@@ -1,6 +1,10 @@
 // ============================================================
 // CAN-логгер Лада Гранта (М74CAN): ESP32-S3 + Wi-Fi + TWAI 500 кбит/с
 //
+// ВЕРСИЯ 28 - сборка прошивки в GitHub Actions (Arduino IDE больше не нужна):
+//   правка скетча на GitHub -> Actions собирает .bin -> заливка через /ota.
+//   Файл скетча переименован в granta_logger.ino, build.yml приведён к нему.
+//
 // ВЕРСИЯ 27 - v26 + веб-обновление прошивки:
 //   * страница /ota: кнопка заливки .bin прямо из браузера (Update.h).
 //     Файл .bin берётся из сборки Arduino IDE или из Artifacts GitHub
@@ -74,6 +78,7 @@
 //   * Реакции ЭБУ печатаются в ленту и пишутся в /log.txt (EV;...).
 //
 // ИСТОРИЯ:
+//   v28 - версия в интерфейсе и шапке - 28; сборка через GitHub Actions.
 //   v27 - веб-обновление прошивки: страница /ota с кнопкой заливки .bin,
 //     кнопка "Обновление прошивки" внизу главной страницы.
 //   v26 - сканер круиза удалён; лента событий пишется в /log.txt (EV;...),
@@ -814,7 +819,7 @@ void handleRoot() {
   <head>
   <meta charset='utf-8'>
   <meta name='viewport' content='width=device-width,initial-scale=1'>
-  <title>Гранта CAN v27</title>
+  <title>Гранта CAN v28</title>
   <style>
   body{font-family:sans-serif;margin:10px;background:#14141a;color:#ddd}
   h2{color:#8cf;margin:6px 0}h3{color:#8cf;margin:16px 0 6px}
@@ -836,7 +841,7 @@ void handleRoot() {
   </style>
   </head>
   <body>
-  <h2>Гранта CAN v27 - круиз</h2>
+  <h2>Гранта CAN v28 - круиз</h2>
 
 
 <div>
@@ -1391,7 +1396,7 @@ void processCommand(String cmd) {
   c.toLowerCase();
 
   if (c == "help") {
-    telnetSay("Команды v27:");
+    telnetSay("Команды v28:");
     telnetSay(" quiet | verbose | status | clear");
     telnetSay(" start | stop | pause | resume   - запись лога");
     telnetSay(" txmode | rxmode                 - режим CAN");
@@ -1508,7 +1513,7 @@ void setup() {
   Serial.begin(115200);
   delay(300);
   Serial.println();
-  Serial.println("=== CAN-логгер Гранта v27 (OTA + веб-аплоад) ===");
+  Serial.println("=== CAN-логгер Гранта v28 (OTA + веб-аплоад) ===");
 
   spiffsOk = SPIFFS.begin(true);
   if (spiffsOk) {
@@ -1588,8 +1593,8 @@ void setup() {
   server.onNotFound([]() { server.send(404, "text/plain; charset=utf-8", "нет такой страницы"); });
   server.begin();
 
-  pushEvent(spiffsOk ? "Модуль загружен: v27 (OTA + веб-аплоад), SPIFFS: OK"
-                     : "Модуль загружен: v27 (OTA + веб-аплоад), !!! SPIFFS НЕ СМОНТИРОВАН");
+  pushEvent(spiffsOk ? "Модуль загружен: v28 (OTA + веб-аплоад), SPIFFS: OK"
+                     : "Модуль загружен: v28 (OTA + веб-аплоад), !!! SPIFFS НЕ СМОНТИРОВАН");
 }
 
 void loop() {
