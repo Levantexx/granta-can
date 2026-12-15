@@ -31,9 +31,9 @@ jobs:
 
       - name: Сборка прошивки
         run: |
-          mkdir -p granta_logger_v27
-          cp granta_logger_v27.ino granta_logger_v27/
-          arduino-cli compile --fqbn esp32:esp32:esp32s3 granta_logger_v27 --export-binaries
+          mkdir -p granta_logger
+          cp granta_logger.ino granta_logger/
+          arduino-cli compile --fqbn esp32:esp32:esp32s3 granta_logger --export-binaries
 
       - name: Публикация .bin
         uses: actions/upload-artifact@v4
