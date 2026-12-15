@@ -1,0 +1,36 @@
+name: Сборка прошивки Гранта
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Установка arduino-cli
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh | BINDIR=~/.local/bin sh
+          echo "$HOME/.local/bin" >> $GITHUB_PATH
+
+      - name: Настройка окружения
+        run: |
+          arduino-cli config init
+          arduino-cli config set board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32
+
+      - name: Сборка прошивки
+        run: |
+          mkdir -p granta_logger_v27
+          cp granta_logger_v27.ino granta_logger_v27/
+          arduino-cli compile --fqbn esp32:esp32:esp32s3 granta_logger_v27 --export-binaries
+
+      - name: Публикация .bin
+        uses: actions/upload-artifact@v4
+        with:
+          name: granta-firmware
+          path: granta_logger_v27/build/**/*.bin
