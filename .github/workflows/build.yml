@@ -40,4 +40,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: granta-firmware-${{ env.VERSION }}
-          path: granta_logger_v27/build/**/*.bin
+          path: granta_logger/build/**/*.bin
