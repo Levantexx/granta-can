@@ -1,6 +1,16 @@
 // ============================================================
 // CAN-логгер Лада Гранта (М74CAN): ESP32-S3 + Wi-Fi + TWAI 500 кбит/с
 //
+// ВЕРСИЯ 29 - живой монитор реакции ЭБУ + кадр по CRC-контракту:
+//   * секция "ЖИВОЙ МОНИТОР" на главной странице: обороты, скорость,
+//     тормоз, зажигание, лампы 35D, состояние кнопки круиза и ЛЕНТА
+//     ИЗМЕНЕНИЙ байта4 0x35D - обновление 500 мс, реакция видна сразу;
+//   * ЗАДЕРЖКА РЕАКЦИИ ЭБУ в мс: от посылки 4A2 до смены байта4 35D;
+//   * расшифровка изменившихся битов по карте v24 прямо на странице;
+//   * /test?action=crc: кадр 4A2 DLC 4 по контракту pflash_034:
+//     {d0=режим<<4, d1=счётчик<<4, d2=0xFF^CRC8(poly 0x1D), d3=0};
+//   * весь остальной код (лог, триггер, RealDash, OTA, терминал) не тронут.
+//
 // ВЕРСИЯ 28 - сборка прошивки в GitHub Actions (Arduino IDE больше не нужна):
 //   правка скетча на GitHub -> Actions собирает .bin -> заливка через /ota.
 //   Файл скетча переименован в granta_logger.ino, build.yml приведён к нему.
@@ -78,7 +88,7 @@
 //   * Реакции ЭБУ печатаются в ленту и пишутся в /log.txt (EV;...).
 //
 // ИСТОРИЯ:
-//   v28 - версия в интерфейсе и шапке - 28; сборка через GitHub Actions.
+//   v29 - версия в интерфейсе и шапке - 28; сборка через GitHub Actions.
 //   v27 - веб-обновление прошивки: страница /ota с кнопкой заливки .bin,
 //     кнопка "Обновление прошивки" внизу главной страницы.
 //   v26 - сканер круиза удалён; лента событий пишется в /log.txt (EV;...),
@@ -216,6 +226,19 @@ unsigned long ccWaitUntil = 0;
 bool ccReaction = false;     // реакция зафиксирована
 uint8_t ccMask = 0;          // маска изменившихся битов байта4 35D
 unsigned long ccReactTime = 0;
+
+// --- v29: живой монитор реакции ЭБУ ---
+unsigned long ccSendTime = 0;   // момент последней посылки 4A2
+unsigned long ccReactMs = 0;    // задержка реакции ЭБУ, мс
+uint8_t crcCnt = 0;             // v29: счётчик CRC-кадра 0..15
+struct HistEntry {
+  unsigned long ms;             // момент смены байта4 35D
+  uint8_t prev;                 // байт4 ДО (без бита тормоза)
+  uint8_t now;                  // байт4 ПОСЛЕ (без бита тормоза)
+};
+#define HIST_MAX 12
+HistEntry hist35D[HIST_MAX];
+int histCount = 0, histPos = 0;
 
 // --- v20: текущее состояние байта4 0x35D - печать перед посылкой кнопки ---
 String ccStateNow() {
@@ -566,6 +589,8 @@ bool doSendFrame(uint32_t id, uint8_t dlc, const uint8_t *data) {
   if (ok) {
     txCount++;
     logTxFrame(id, dlc, data);
+    // v29: момент посылки 4A2 - для расчёта задержки реакции ЭБУ
+    if (id == 0x4A2) { ccSendTime = millis(); ccReactMs = 0; }
   }
   return ok;
 }
@@ -706,6 +731,8 @@ void processFrame(twai_message_t *m) {
         ccReaction = true;
         ccMask = nowB ^ prevB;
         ccReactTime = millis();
+        // v29: задержка реакции ЭБУ - от посылки 4A2 до смены байта4
+        if (ccSendTime && millis() >= ccSendTime) ccReactMs = millis() - ccSendTime;
         String bits = "";
         for (int k = 7; k >= 0; k--)
           if (ccMask & (1 << k)) bits += "b" + String(k) + " ";
@@ -713,6 +740,15 @@ void processFrame(twai_message_t *m) {
                   ": байт4 0x" + hex8(prevB) + " -> 0x" + hex8(nowB) +
                   " биты: " + bits);
       }
+    }
+    // v29: лента изменений байта4 35D (без тормозного бита 0x10)
+    uint8_t smB = b4 & (uint8_t)~0x10;
+    if (seen35Db4 && smB != (last35Db4 & (uint8_t)~0x10)) {
+      hist35D[histPos].ms = millis();
+      hist35D[histPos].prev = last35Db4 & (uint8_t)~0x10;
+      hist35D[histPos].now = smB;
+      histPos = (histPos + 1) % HIST_MAX;
+      if (histCount < HIST_MAX) histCount++;
     }
     last35Db4 = b4;
     seen35D = true;
@@ -819,7 +855,7 @@ void handleRoot() {
   <head>
   <meta charset='utf-8'>
   <meta name='viewport' content='width=device-width,initial-scale=1'>
-  <title>Гранта CAN v28</title>
+  <title>Гранта CAN v29</title>
   <style>
   body{font-family:sans-serif;margin:10px;background:#14141a;color:#ddd}
   h2{color:#8cf;margin:6px 0}h3{color:#8cf;margin:16px 0 6px}
@@ -838,10 +874,21 @@ void handleRoot() {
   #l_limit.on{background:#b33}#l_brake.on{background:#d00}
   #l_wait{background:#773;display:none}
   #l_react{background:#dd0;color:#000;display:none;font-weight:bold}
+  #livebox{background:#1c1c24;border:1px solid #345;border-radius:8px;
+  padding:8px;margin:6px 0}
+  .lval{font-weight:bold;color:#ff0}
+  .mono{font-family:monospace}
+  #lv_banner{margin:6px 0;padding:6px;border-radius:6px;display:none;
+  font-weight:bold;font-size:14px}
+  #lv_banner.react{background:#0a4;color:#fff;display:block}
+  #lv_banner.wait{background:#763;color:#ffd;display:block}
+  #lv_hist{font-size:12px;font-family:monospace;max-height:150px;
+  overflow-y:auto;background:#111;border-radius:6px;padding:4px}
+  #lv_hist div{padding:1px 4px;border-bottom:1px solid #222;color:#9cf}
   </style>
   </head>
   <body>
-  <h2>Гранта CAN v28 - круиз</h2>
+  <h2>Гранта CAN v29 - круиз</h2>
 
 
 <div>
@@ -852,6 +899,20 @@ void handleRoot() {
 <span class='lamp' id='l_brake'>ТОРМОЗ 0x10</span>
 <span class='lamp' id='l_wait'>жду реакцию...</span>
 <span class='lamp' id='l_react'>ЭБУ РЕАГИРУЕТ</span>
+</div>
+
+<h3>ЖИВОЙ МОНИТОР ЭБУ (v29)</h3>
+<div id='livebox'>
+<div><span class='lval' id='lv_rpm'>--</span> об/мин &nbsp;
+<span class='lval' id='lv_spd'>--</span> км/ч &nbsp;
+зажигание: <span class='lval' id='lv_eng'>--</span> &nbsp;
+тормоз: <span class='lval' id='lv_brk'>--</span></div>
+<div style='margin-top:4px'>35D байт4: <span class='mono lval' id='lv_b4'>--</span>
+&nbsp; CAN: <span class='lval' id='lv_tx'>rx</span>
+&nbsp; последняя кнопка: <span class='mono' id='lv_last'>--</span>
+&nbsp; задержка реакции: <span class='lval' id='lv_lat'>--</span></div>
+<div id='lv_banner'></div>
+<div id='lv_hist'></div>
 </div>
 
 <h3>Панель круиза</h3>
@@ -900,6 +961,19 @@ void handleRoot() {
 <div class='note'>ОДНА посылка: 00 01 -> посылка -> 00 04 (паузы 5 с).
 ЛЕСТНИЦА: перебирает 01 02 04 08 10 20 40 80 в выбранном байте.
 Реакцию смотреть по байту 4 кадра 35D (лампы в статусе) и в ленте.</div>
+
+<h3>Кадр 4A2 по CRC-контракту (DLC 4)</h3>
+<form action='/test' method='get'>
+d0 (режим): <select name='val'>
+<option value='00'>00 - круиз выкл</option>
+<option value='10'>10 - режим 1</option>
+<option value='20' selected>20 - режим 2</option>
+</select>
+<button name='action' value='crc'>ПОСЫЛКА CRC-КАДРА</button>
+</form>
+<div class='note'>Формат: {d0=режим&lt;&lt;4, d1=счётчик&lt;&lt;4,
+d2=0xFF^CRC8(poly 0x1D), d3=0}. Каждая посылка инкрементирует счётчик
+0..15 - ЭБУ проверяет его на смену. Реакция - в живом мониторе и в ленте.</div>
 
 
 
@@ -973,7 +1047,37 @@ function upd(){
 fetch('/st').then(r=>r.text()).then(t=>{document.getElementById('st').textContent=t});
 fetch('/evdata').then(r=>r.text()).then(t=>{document.getElementById('ev').textContent=t});
 }
-setInterval(upd,2000);setInterval(ccupd,700);upd();ccupd();
+function bitnames(m){
+ var r=[];var map={0:'ЗЕЛ',1:'МИГ',6:'ЖЁЛТ',7:'SL'};
+ for(var k=7;k>=0;k--){if(m&(1<<k))r.push('b'+k+((k in map)?'('+map[k]+')':''));}
+ return r.join(',')||'-';}
+function liveupd(){
+fetch('/live').then(r=>r.json()).then(j=>{
+ document.getElementById('lv_rpm').textContent=j.rpm;
+ document.getElementById('lv_spd').textContent=j.spd;
+ document.getElementById('lv_eng').textContent=j.eng?'вкл':'выкл';
+ document.getElementById('lv_brk').textContent=j.brake?'НАЖАТ':'нет';
+ document.getElementById('lv_b4').textContent=j.seen?('0x'+j.b4):'--';
+ document.getElementById('lv_tx').textContent=j.tx?'TX':'rx';
+ document.getElementById('lv_last').textContent='00 '+j.last;
+ document.getElementById('lv_lat').textContent=j.react?(j.lat+' мс'):'--';
+ var bn=document.getElementById('lv_banner');
+ if(j.react){bn.className='react';
+  bn.textContent='ЭБУ ОТРЕАГИРОВАЛ на 4A2 00 '+j.last+': маска 0x'+j.mask+
+  ' ['+bitnames(parseInt(j.mask,16))+'] задержка '+j.lat+' мс';}
+ else if(j.wait){bn.className='wait';
+  bn.textContent='ЖДУ РЕАКЦИЮ на 4A2 00 '+j.last+' ...';}
+ else {bn.className='';}
+ var h=document.getElementById('lv_hist');
+ if(!j.hist.length){h.innerHTML='<div>изменений байта4 35D пока нет</div>';}
+ else{var s='';
+  for(var i=j.hist.length-1;i>=0;i--){var e=j.hist[i];
+   s+='<div>'+e.ms+' мс: 0x'+e.p+' -> 0x'+e.n+
+   ' ['+bitnames(parseInt(e.n,16)^parseInt(e.p,16))+']</div>';}
+  h.innerHTML=s;}
+});}
+setInterval(upd,2000);setInterval(ccupd,700);setInterval(liveupd,500);
+upd();ccupd();liveupd();
 </script></body></html>)rawliteral";
   server.send(200, "text/html", p);
   }
@@ -1162,7 +1266,41 @@ void testTick() {
   }
 }
 
-// веб-обработчик: /test?byte=2&val=01&action=single|ladder|stop&on&rst
+// --- v29: CRC8 poly 0x1D, init 0xFF (контракт кадра 4A2 из pflash_034) ---
+uint8_t crc8_1d(const uint8_t *d, int n) {
+  uint8_t crc = 0xFF;
+  for (int i = 0; i < n; i++) {
+    crc ^= d[i];
+    for (int b = 0; b < 8; b++)
+      crc = (crc & 0x80) ? (uint8_t)((crc << 1) ^ 0x1D) : (uint8_t)(crc << 1);
+  }
+  return crc;
+}
+
+// v29: одиночный кадр 4A2 DLC 4: {d0=режим<<4, d1=счётчик<<4, d2=CRC, d3=0}
+void crcSendFrame(uint8_t d0mode) {
+  if (idBusyOnBus(0x4A2)) {
+    pushEvent("CRC-кадр: 4A2 занят на шине - пропущено");
+    return;
+  }
+  if (!txMode) {
+    setCanMode(false);
+    manualAuto = true;
+    pushEvent("Автопереход в tx (CRC-кадр)");
+  }
+  lastManualSend = millis();
+  uint8_t d1 = (uint8_t)((crcCnt << 4) & 0xF0);
+  uint8_t src[2] = { d0mode, d1 };
+  uint8_t d2 = (uint8_t)(0xFF ^ crc8_1d(src, 2));
+  uint8_t f[4] = { d0mode, d1, d2, 0x00 };
+  bool ok = doSendFrame(0x4A2, 4, f);
+  pushEvent(String("CRC-кадр: 4A2 DLC4 ") + hex8(d0mode) + " " + hex8(d1) +
+            " " + hex8(d2) + " 00, счётчик " + String(crcCnt) +
+            (ok ? " - послано" : " - !!! кадр не ушёл"));
+  crcCnt = (crcCnt + 1) & 0x0F;
+}
+
+// веб-обработчик: /test?byte=2&val=01&action=single|ladder|stop|crc&on&rst
 void handleTest() {
   if (server.hasArg("byte"))
     tcfg.byteIdx = (uint8_t)constrain(server.arg("byte").toInt(), 0, 7);
@@ -1173,6 +1311,7 @@ void handleTest() {
   String act = server.arg("action");
   if      (act == "single") testStart(false);
   else if (act == "ladder") testStart(true);
+  else if (act == "crc")    crcSendFrame(tcfg.value);
   else if (act == "stop")   testStop();
   server.sendHeader("Location", "/");
   server.send(303);
@@ -1203,6 +1342,38 @@ void handleCcState() {
   j += ",\"react\":";
   j += ccReaction ? "1" : "0";
   j += ",\"mask\":\"" + hex8(ccMask) + "\"}";
+  server.send(200, "application/json", j);
+}
+
+// v29: живой монитор - всё состояние шины и реакции ЭБУ одним JSON
+void handleLive() {
+  if (ccReaction && millis() - ccReactTime > 10000) ccReaction = false;
+  String j = "{\"rpm\":" + String(rpm, 0);
+  j += ",\"spd\":" + String(speedKmh, 1);
+  j += ",\"eng\":" + String(engineOn ? 1 : 0);
+  j += ",\"brake\":" + String(brakeOn ? 1 : 0);
+  j += ",\"green\":" + String(cruiseGreen ? 1 : 0);
+  j += ",\"blink\":" + String(cruiseBlink ? 1 : 0);
+  j += ",\"lamp\":" + String(cruiseLamp ? 1 : 0);
+  j += ",\"lim\":" + String(limiterLamp ? 1 : 0);
+  j += ",\"seen\":" + String(seen35Db4 ? 1 : 0);
+  j += ",\"b4\":\"" + hex8(last35Db4) + "\"";
+  j += ",\"wait\":" + String(ccWaiting ? 1 : 0);
+  j += ",\"react\":" + String(ccReaction ? 1 : 0);
+  j += ",\"mask\":\"" + hex8(ccMask) + "\"";
+  j += ",\"last\":\"" + hex8(ccLastByte) + "\"";
+  j += ",\"lat\":" + String(ccReactMs);
+  j += ",\"tx\":" + String(txMode ? 1 : 0);
+  j += ",\"hist\":[";
+  int start = (histPos - histCount + HIST_MAX) % HIST_MAX;
+  for (int i = 0; i < histCount; i++) {
+    HistEntry *e = &hist35D[(start + i) % HIST_MAX];
+    if (i) j += ",";
+    j += "{\"ms\":" + String((unsigned long)e->ms) +
+         ",\"p\":\"" + hex8(e->prev) +
+         "",\"n\":\"" + hex8(e->now) + "\"}";
+  }
+  j += "]}";
   server.send(200, "application/json", j);
 }
 
@@ -1396,7 +1567,7 @@ void processCommand(String cmd) {
   c.toLowerCase();
 
   if (c == "help") {
-    telnetSay("Команды v28:");
+    telnetSay("Команды v29:");
     telnetSay(" quiet | verbose | status | clear");
     telnetSay(" start | stop | pause | resume   - запись лога");
     telnetSay(" txmode | rxmode                 - режим CAN");
@@ -1513,7 +1684,7 @@ void setup() {
   Serial.begin(115200);
   delay(300);
   Serial.println();
-  Serial.println("=== CAN-логгер Гранта v28 (OTA + веб-аплоад) ===");
+  Serial.println("=== CAN-логгер Гранта v29 (OTA + веб-аплоад) ===");
 
   spiffsOk = SPIFFS.begin(true);
   if (spiffsOk) {
@@ -1576,6 +1747,7 @@ void setup() {
   server.on("/st", handleStatus);
   server.on("/evdata", handleEventsData);
   server.on("/ccstate", handleCcState);
+  server.on("/live", handleLive);
   server.on("/start", handleStart);
   server.on("/stop", handleStop);
   server.on("/clear", handleClearLog);
@@ -1593,8 +1765,8 @@ void setup() {
   server.onNotFound([]() { server.send(404, "text/plain; charset=utf-8", "нет такой страницы"); });
   server.begin();
 
-  pushEvent(spiffsOk ? "Модуль загружен: v28 (OTA + веб-аплоад), SPIFFS: OK"
-                     : "Модуль загружен: v28 (OTA + веб-аплоад), !!! SPIFFS НЕ СМОНТИРОВАН");
+  pushEvent(spiffsOk ? "Модуль загружен: v29 (OTA + веб-аплоад), SPIFFS: OK"
+                     : "Модуль загружен: v29 (OTA + веб-аплоад), !!! SPIFFS НЕ СМОНТИРОВАН");
 }
 
 void loop() {
