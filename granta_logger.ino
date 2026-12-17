@@ -1371,7 +1371,10 @@ void handleLive() {
     if (i) j += ",";
     j += "{\"ms\":" + String((unsigned long)e->ms) +
          ",\"p\":\"" + hex8(e->prev) +
-         "",\"n\":\"" + hex8(e->now) + "\"}";
+         "",\"n\":\"" + 
+      hex8(e->now) + 
+      "\"
+      }";
   }
   j += "]}";
   server.send(200, "application/json", j);
