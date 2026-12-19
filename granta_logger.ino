@@ -1,6 +1,23 @@
 // ============================================================
 // CAN-логгер Лада Гранта (М74CAN): ESP32-S3 + Wi-Fi + TWAI 500 кбит/с
 //
+// ВЕРСИЯ 31.9.3 - панель MMC на главной + гейт пакета + отсечение эха:
+//   * страница /mmc удалена целиком: панель ММС (CC/SL/OFF/SET/+/-,
+//     индикатор, скорость, DEMO-окно с клавиатурой) перенесена на главную,
+//     вкладка "Окно круиза (MMC)" и роут /mmc больше не существуют;
+//   * /mmcbtn - прямые ключи: cc/sl/off/set/plus/minus -> 01/02/04/08/10/20;
+//   * СВОЁ ЭХО 4A2: отправленный кадр запоминается в doSendFrame,
+//     эхо отсекается в processFrame сразу после framesTotal (не снимает
+//     шлюз, не попадает в seen и лог);
+//   * ГЕЙТ ПАКЕТА: mmcPktEnable - пакет DLL шлётся только когда включён
+//     (кнопка ПАКЕТ на странице или /mmcpkt); mmcScheduler сбрасывает
+//     шлюз, если пакет выключили посреди запроса;
+//   * /mmcstate: поле pkten; панель MMC обновляется раз в 500 мс (mmcupd);
+//   * MIN_WHITELIST + 0x1F9 (минимальный стек пишет и скорость);
+//   * поля ввода периода со страницы убраны (700 мс по умолчанию, SPIFFS);
+//   * дубль MMC-кадра в пачке (mmcSendButton из loop) убран - пачка шлёт
+//     один кадр doSendFrame.
+//
 // ВЕРСИЯ 31.9.2 - исправления по проверке:
 //   * HC_OK/EMPTY/NACK/TIMEOUT/WAIT -> HC_STATE_*: короткие константы не существовали,
 //     повторная ошибка компиляции (Arduino, строки 1063-1222);
@@ -141,7 +158,7 @@
 //     cc batch / ccbatch, переменные, вызовы в триге). Триг и стеки
 //     не тронуты.
 //   * v24.2: МИНИМАЛЬНЫЙ СТЕК - третья ступень fullstack: в файл пишутся
-//     только 35D/4A2/C80 (TX 4A2/C80 и так пишутся), поток в файл падает
+//     только 35D/4A2/C80/1F9 (TX 4A2/C80 и так пишутся), поток в файл падает
 //     в сотни раз - хватит на минуты. Цикл: белый -> полный -> минимальный.
 //   * v24.1: 1) hold: убрана строка holdDlc = 0, затиравшая dlc -
 //     hold не стартовал никогда; 2) триг-буфер сбрасывается при новом
@@ -328,6 +345,13 @@ uint16_t mmcCodeToEvent(uint8_t code) {
     if (mmcCode2Ev[i] == code) return (uint16_t)(0xFA1 + i);
   return 0;
 }
+// v31.9.3: подавление собственного эха кадра 4A2 и шлюз пакета MMC
+uint8_t mmcEchoData[8];
+uint8_t mmcEchoDlc = 0;
+unsigned long mmcEchoTime = 0;
+bool mmcEchoValid = false;
+bool mmcPktEnable = false;   // отправка пакета DLL разрешена (тумблер /mmcpkt)
+
 
 // Контрольный байт старого кадра: вклад битов d0 и d1 в XOR (цепочка
 // TST/EOR дизасма). Биты 0x08 и 0x04 байта d1 в контроль НЕ входят.
@@ -396,7 +420,7 @@ String mmcHexStr(const uint8_t *f) {
 // ------------------- состояние -------------------
 bool logging = false;
 bool fullStack = false;           // v22: полный стек - писать ВСЕ кадры
-bool minStack = false;            // v24.2: минимальный стек - только 35D/4A2/C80
+bool minStack = false;            // v24.2: минимальный стек - только 35D/4A2/C80/1F9
 File logFile;
 unsigned long logBytes = 0;
 
@@ -514,7 +538,7 @@ bool logWanted(uint32_t id) {
 // v24.2: минимальный стек - в файл пишутся только ключевые кадры.
 // 4A2 и C80 - наши TX (попадают в лог через logTxFrame и без фильтра),
 // этот фильтр фактически режет RX-поток до одной ламповой 35D.
-const uint32_t MIN_WHITELIST[] = { 0x35D, 0x4A2, 0xC80 };
+const uint32_t MIN_WHITELIST[] = { 0x35D, 0x4A2, 0xC80, 0x1F9 };
 bool minWanted(uint32_t id) {
   for (unsigned i = 0; i < sizeof(MIN_WHITELIST) / sizeof(MIN_WHITELIST[0]); i++)
     if (MIN_WHITELIST[i] == id) return true;
@@ -529,7 +553,7 @@ void cycleStackMode() {
     pushEvent("Лог: белый список ID");
   } else if (fullStack) {
     fullStack = false; minStack = true;
-    pushEvent("Лог: МИНИМАЛЬНЫЙ СТЕК (только 35D/4A2/C80)");
+    pushEvent("Лог: МИНИМАЛЬНЫЙ СТЕК (только 35D/4A2/C80/1F9)");
   } else {
     fullStack = true;
     pushEvent("Лог: ПОЛНЫЙ СТЕК (все ID)");
@@ -810,6 +834,12 @@ bool doSendFrame(uint32_t id, uint8_t dlc, const uint8_t *data) {
   bool ok = twai_transmit(&msg, pdMS_TO_TICKS(50)) == ESP_OK;
   if (ok) {
     txCount++;
+    if (id == 0x4A2) {   // v31.9.3: запоминаем отправленное - для отсечения эха
+      for (uint8_t i = 0; i < dlc && i < 8; i++) mmcEchoData[i] = data[i];
+      mmcEchoDlc = dlc;
+      mmcEchoTime = millis();
+      mmcEchoValid = true;
+    }
     logTxFrame(id, dlc, data);
     // v29: момент посылки 4A2 - для расчёта задержки реакции ЭБУ
     if (id == 0x4A2) { ccSendTime = millis(); ccReactMs = 0; }
@@ -892,6 +922,7 @@ void mmcPublishEvent(uint16_t ev) {
               ") " + mmcBtns[i].r1 + "/" + mmcBtns[i].r2 + "/" + mmcBtns[i].r3 + " мс");
     break;
   }
+  if (!mmcPktEnable) return;   // v31.9.3: пакет DLL шлём только когда включён
   switch (ev) {
     case 0xFA1: mmcBuildPacket(0xE0, MMC_T_E0_A_ON,  0x00); break; // параметр 0x0A вкл
     case 0xFA2: mmcBuildPacket(0xE0, MMC_T_E0_A_OFF, 0x00); break; // параметр 0x0A выкл
@@ -908,6 +939,8 @@ void mmcPublishEvent(uint16_t ev) {
 // (любой принятый кадр снимает) или по таймауту 1000 мс
 void mmcScheduler() {
   if (!mmcGwBusy) return;
+  // v31.9.3: пакет выключили посреди запроса - шлюз сбрасываем
+  if (!mmcPktEnable) { mmcGwBusy = false; return; }
   // v31.9.2: таймаут - от старта запроса (mmcGwStart), ретрай - от последнего
   // повтора (mmcGwT). Раньше ретрай сбрасывал общий счётчик, и таймаут 1000 мс
   // был недостижим - пакеты ретраились бесконечно.
@@ -985,7 +1018,7 @@ void startLogging() {
   logging = true;
   pushEvent(String("Запись: лог начат с чистого файла, свободно ") + String(freeKB) +
             " кБ, " +
-            (fullStack ? "ПОЛНЫЙ СТЕК (все ID)" : (minStack ? "МИНИМАЛЬНЫЙ СТЕК (35D/4A2/C80)" : "белый список")));
+            (fullStack ? "ПОЛНЫЙ СТЕК (все ID)" : (minStack ? "МИНИМАЛЬНЫЙ СТЕК (35D/4A2/C80/1F9)" : "белый список")));
 }
 
 void stopLogging() {
@@ -1309,143 +1342,6 @@ void ccSendCode(uint8_t byteVal, bool allowBusy) {
   }
 }
 
-// страница /mmc - окно круиза, отдельной вкладкой (как /hc и /ota)
-void handleMmcPage() {
-  String p = R"rawliteral(<!DOCTYPE html>
-<html lang="ru">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Окно круиза (MMC) - Гранта CAN</title>
-<style>
-body{font-family:"PT Sans",Arial,sans-serif;margin:0 auto;max-width:560px;
-padding:12px 14px 40px;background:#14141a;color:#ddd}
-h2{color:#8cf;margin:6px 0 10px}
-button{display:inline-block;margin:3px;padding:8px 14px;font-size:15px;
-border:0;border-radius:6px;background:#2a6;color:#fff;cursor:pointer}
-button:active{transform:translateY(1px)}
-.note{font-size:13px;color:#999;margin-top:8px;line-height:1.5}
-a{color:#8cf}
-#panel{width:150px;background:#000;border:2px solid #444;border-radius:8px;
-padding:8px;margin:12px auto;transition:opacity .3s}
-#panel.min{opacity:.45}
-.ptop{display:flex;justify-content:space-between;align-items:center;height:32px}
-#ind{width:32px;height:32px;border-radius:4px;background:#000;color:#bbb;
-font-size:19px;line-height:32px;text-align:center;cursor:pointer;font-weight:bold}
-#ind.g{color:#3c3}#ind.y{color:#fc0}
-#ind.stop{color:#f55;font-size:11px}
-#exitbtn{width:32px;height:32px;border-radius:4px;background:#000;color:#fff;
-font-size:18px;line-height:30px;text-align:center;border:1px solid #444;padding:0}
-.pbtn{display:block;width:112px;height:54px;margin:8px auto;border:2px solid #fff;
-border-radius:8px;background:#000;color:#fff;font-size:26px;font-weight:bold;
-cursor:pointer;padding:0}
-.pbtn.dim{color:#bbb}
-.pbtn.gr{color:#3c3}
-.pbtn span{font-size:15px;vertical-align:middle}
-#speed{font-family:monospace;font-size:24px;color:#333;text-align:center;height:32px;line-height:32px}
-#speed.on{color:#fff}
-#demo{display:block;width:112px;margin:6px auto 0;background:#000;color:#fff;
-border:0;font-size:15px;font-weight:bold;letter-spacing:2px;cursor:pointer;padding:6px 0}
-#demoWin{width:214px;background:#000;border:2px solid #444;border-radius:8px;
-padding:10px;margin:12px auto;display:none}
-#demoWin .hc{color:#fff;font-size:19px;font-weight:bold;text-align:center;margin:6px 0}
-#demoWin .note{color:#aaa}
-.kb{display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px}
-.kb button{background:#000;border:2px solid #fff;border-radius:6px;height:42px;
-color:#fff;font-size:18px;font-weight:bold;margin:0;padding:0}
-#line{font-family:monospace;font-size:12px;background:#1c1c1c;padding:8px;
-border-radius:6px;margin:10px 0;white-space:pre-wrap;word-break:break-all;color:#bbb}
-</style>
-</head>
-<body>
-<h2>Окно круиза (MMC)</h2>
-<div id="panel">
- <div class="ptop">
-  <div id="ind" onclick="fold()" title="свернуть/развернуть">?</div>
-  <button id="exitbtn" onclick="fold()">⇥</button>
- </div>
- <button class="pbtn" id="bUp" onclick="send('up')"><span>▲+</span></button>
- <button class="pbtn dim" id="bMode" onclick="send('mode')">OFF</button>
- <button class="pbtn" id="bDown" onclick="send('down')"><span>▼−</span></button>
- <div id="speed">--</div>
- <button id="demo" onclick="toggleDemo()">DEMO</button>
-</div>
-<div id="demoWin">
- <div class="hc" id="dHc">HardCode:------</div>
- <div class="hc" id="dKey">Key:0</div>
- <div class="kb">
-  <button onclick="key('1')">1</button><button onclick="key('2')">2</button><button onclick="key('3')">3</button>
-  <button onclick="key('4')">4</button><button onclick="key('5')">5</button><button onclick="key('6')">6</button>
-  <button onclick="key('7')">7</button><button onclick="key('8')">8</button><button onclick="key('9')">9</button>
-  <button onclick="key('bk')">←</button><button onclick="key('0')">0</button><button onclick="key('ok')">↵</button>
- </div>
- <div class="note">Проверку ключа выполняет mmc_can.dll, а не логгер - код
- здесь только вводится.</div>
-</div>
-<div id="line">ждём данные из CAN...</div>
-<div class="note"><b>Индикатор:</b> ? - нет данных из CAN-шины; ⏻ - круиз и
-ограничитель выключены; STOP - педаль тормоза; жёлтый/зелёный CC - круиз
-вкл/активен; жёлтый/зелёный SL - ограничитель вкл/активен.<br>
-<b>Кнопка режима:</b> OFF -&gt; CC -&gt; SL -&gt; OFF (кадры 01 / 02 / 04).<br>
-<b>+/-:</b> первый клик - SET-кандидат 08 (активация на текущей скорости),
-дальше 10 / 20 (+/-5 км/ч).<br>
-Установленная скорость - <b>оценка</b> (ЭБУ её значение в CAN не отдаёт,
-правка - /mmcset?v=). Бит активного ограничителя в 35D не подтверждён.</div>
-<p><a href="/">&lt;- на главную</a></p>
-<script>
-var demoOpen=false,keyBuf='';
-function send(k){fetch('/mmcbtn?k='+k).then(function(r){return r.text()}).then(function(t){upd();});}
-function fold(){document.getElementById('panel').classList.toggle('min');}
-function toggleDemo(){
- demoOpen=!demoOpen;
- document.getElementById('demoWin').style.display=demoOpen?'block':'none';
- upd();
-}
-function key(c){
- if(c=='bk'){keyBuf=keyBuf.slice(0,-1);}
- else if(c=='ok'){/* ввод - валидацию ключа делает mmc_can.dll */}
- else if(keyBuf.length<6){keyBuf+=c;}
- document.getElementById('dKey').textContent='Key:'+(keyBuf||'0');
-}
-function upd(){
- fetch('/mmcstate').then(function(r){return r.json()}).then(function(j){
-  var ind=document.getElementById('ind');
-  if(!j.seen){ind.textContent='?';ind.className='';}
-  else if(j.brake){ind.textContent='STOP';ind.className='stop';}
-  else if(j.green||j.lamp){ind.textContent='CC';ind.className=j.green?'g':'y';}
-  else if(j.lim){ind.textContent='SL';ind.className='y';}
-  else{ind.textContent='⏻';ind.className='';}
-  var bm=document.getElementById('bMode');
-  var ccOn=(j.lamp||j.green),slOn=j.lim;
-  bm.textContent=ccOn?'CC':(slOn?'SL':'OFF');
-  bm.className='pbtn '+(ccOn?'gr':(slOn?'gr':'dim'));
-  var sp=document.getElementById('speed');
-  sp.textContent=(j.set>=0)?String(j.set):'--';
-  sp.className=(j.set>=0)?'on':'';
-  var t='скорость авто: '+j.spd+' км/ч\n';
-  if(!j.seen)t+='нет данных из CAN-шины (35D не приходил)\n';
-  if(j.brake)t+='педаль тормоза: НАЖАТА\n';
-  t+=(j.set>=0)?('установлено '+j.set+' км/ч (оценка)'):'установленная скорость: нет';
-  t+='\nкнопка: 4A2 00 '+j.last+'  TX: '+j.fhex;
-  t+='\nпакет MMC: '+j.pkt+'  CRC: '+j.crc+'  шлюз: '+(j.gw?'занят':'свободен');
-  t+='\nсчётчик: '+j.cnt+'  CAN: '+(j.tx?'tx':'rx')+'  поток: '+(j.stream?'идёт':'остановлен');
-  if(j.react)t+='\n!! ЭБУ ОТРЕАГИРОВАЛ на 4A2 00 '+j.last+' маска 0x'+j.mask+' задержка '+j.lat+' мс';
-  else if(j.wait)t+='\nжду реакцию на 4A2 00 '+j.last+' ...';
-  document.getElementById('line').textContent=t;
-  if(demoOpen){
-   fetch('/hcstate').then(function(r){return r.json()})
-    .then(function(h){document.getElementById('dHc').textContent='HardCode:'+h.txt;});
-  }
- }).catch(function(e){});
-}
-setInterval(upd,500);upd();
-</script>
-</body>
-</html>)rawliteral";
-  server.sendHeader("Cache-Control", "no-store");
-  server.send(200, "text/html", p);
-}
-
 void handleMmcState() {
   String j = "{\"seen\":" + String(seen35Db4 ? 1 : 0);
   j += ",\"brake\":" + String(brakeOn ? 1 : 0);
@@ -1460,6 +1356,7 @@ void handleMmcState() {
   j += ",\"pkt\":\"" + mmPktHex + "\"";   // v31.9: 16-байтовый пакет
   j += ",\"crc\":\"" + mmCrcHex + "\"";   // v31.9: контрольная пара
   j += ",\"gw\":" + String(mmcGwBusy ? 1 : 0);  // v31.9: шлюз занят/свободен
+  j += ",\"pkten\":" + String(mmcPktEnable ? 1 : 0);  // v31.9.3: пакет DLL вкл/выкл
   j += ",\"cnt\":" + String(mmcCnt);
   j += ",\"tx\":" + String(txMode ? 1 : 0);
   j += ",\"stream\":" + String(mmcStreamOn ? 1 : 0);
@@ -1478,20 +1375,27 @@ void handleMmcState() {
 void handleMmcBtn() {
   String k = server.arg("k");
   uint8_t code;
-  if (k == "mode") {
-    if (mmcReqMode == 0) code = 0x01;        // OFF -> CC (запрос на включение)
-    else if (mmcReqMode == 1) code = 0x02;   // CC -> SL (запрос ограничителя)
-    else code = 0x04;                        // SL -> OFF (сброс)
-  } else if (k == "up") {
-    code = (mmcSetSpeed < 0) ? 0x08 : 0x10;  // первый +/-: SET-кандидат
-  } else if (k == "down") {
-    code = (mmcSetSpeed < 0) ? 0x08 : 0x20;
-  } else {
-    server.send(400, "text/plain; charset=utf-8", "кнопка: k=up|down|mode");
+  // v31.9.3: прямые ключи кнопок панели MMC
+  if      (k == "cc")    code = 0x01;   // CC ON
+  else if (k == "sl")    code = 0x02;   // SL ON
+  else if (k == "off")   code = 0x04;   // OFF / сброс
+  else if (k == "set")   code = 0x08;   // SET (первый +/-)
+  else if (k == "plus")  code = 0x10;   // +5
+  else if (k == "minus") code = 0x20;   // -5
+  else {
+    server.send(400, "text/plain; charset=utf-8", "кнопка: k=cc|sl|off|set|plus|minus");
     return;
   }
   ccSendCode(code, false);
   server.send(200, "text/plain; charset=utf-8", "ok");
+}
+
+// v31.9.3: тумблер отправки пакета DLL (шлюз MMC)
+void handleMmcPkt() {
+  if (server.hasArg("on")) mmcPktEnable = (server.arg("on") == "1");
+  else mmcPktEnable = !mmcPktEnable;
+  pushEvent(String("MMC-пакет: ") + (mmcPktEnable ? "ВКЛ" : "ВЫКЛ"));
+  server.send(200, "text/plain; charset=utf-8", mmcPktEnable ? "1" : "0");
 }
 
 // v31.8: ручная правка установленной скорости (калибровка оценки)
@@ -1509,6 +1413,14 @@ void handleMmcSet() {
 // ============================================================
 void processFrame(twai_message_t *m) {
   framesTotal++;
+  // v31.9.3: СВОЁ эхо 4A2 отсекаем сразу - не снимает шлюз, не попадает в seen/лог
+  if (mmcEchoValid && m->identifier == 0x4A2 && m->data_length_code == mmcEchoDlc &&
+      millis() - mmcEchoTime < 100) {
+    bool same = true;
+    for (uint8_t i = 0; i < mmcEchoDlc; i++)
+      if (m->data[i] != mmcEchoData[i]) { same = false; break; }
+    if (same) return;
+  }
   // v31.9.2: любой принятый кадр снимает шлюз MMC (было только по таймауту)
   if (mmcGwBusy) { mmcGwBusy = false; pushEvent("MMC-шлюз: снят по принятому кадру"); }
   registerSeen(m->identifier);
@@ -1645,7 +1557,7 @@ String getStatusText() {
   s += logging ? "идёт" : "остановлена";
   s += ", лог " + String(logBytes) + " байт";
   s += fullStack ? " | ПОЛНЫЙ СТЕК (все ID)"
-         : (minStack ? " | МИНИ-СТЕК (35D/4A2/C80)" : " | белый список");
+         : (minStack ? " | МИНИ-СТЕК (35D/4A2/C80/1F9)" : " | белый список");
   if (logWriteErr) s += " (ошибок записи " + String(logWriteErr) + ")";
   s += "\n";
   if (trigMode) {
@@ -1690,7 +1602,7 @@ void handleRoot() {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Гранта CAN v31.9.2</title>
+<title>Гранта CAN v31.9.3</title>
 <style>
 body{font-family:"PT Sans",Arial,sans-serif;margin:0 auto;max-width:560px;
 padding:12px 14px 40px;background:#14141a;color:#ddd}
@@ -1715,40 +1627,68 @@ background:#333;color:#777;font-size:13px}
 #lv_banner{margin-top:6px;min-height:18px;font-size:14px}
 #lv_banner.react{color:#6f6}#lv_banner.wait{color:#fd6}
 #lv_hist{margin-top:6px;font-size:13px;color:#aaa;max-height:120px;overflow-y:auto}
+#panel{display:flex;gap:10px;margin:8px 0;align-items:flex-start}
+.pcol{display:flex;flex-direction:column;gap:8px}
+.pbtn{width:112px;height:54px;border:1px solid #345;border-radius:10px;background:#223;
+color:#cde;display:flex;align-items:center;justify-content:center;cursor:pointer;
+user-select:none;text-align:center;font-size:15px}
+.pbtn:active{background:#355}
+#ind{width:26px;height:26px;border-radius:50%;background:#445;margin:2px auto}
+#speed{font-size:30px;text-align:center;color:#8cf}
+#pstate{font-size:12px;color:#89a;text-align:center}
+#demoWin{border:1px solid #345;border-radius:10px;padding:8px;margin:8px 0}
+#dHc{font-size:15px;color:#fa0;margin-bottom:6px}
+#line{font-size:20px;letter-spacing:2px;color:#dfd;min-height:26px}
+#kb{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0;max-width:300px}
+#kb .kbtn{width:56px;height:40px;font-size:16px;padding:0;margin:0}
 </style>
 </head>
 <body>
-<h2>Гранта CAN v31.9.2 - круиз + MMC</h2>
+<h2>Гранта CAN v31.9.3 - круиз + MMC</h2>
 
 <h3>Круиз-модуль (MMC)</h3>
-<form onsubmit="saveP('period2');return false">
-период, мс: <input id="period2" value="700" size="6" maxlength="6">
-<button class="b2">СОХРАНИТЬ</button>
-<button id="sbtn2" class="b2" data-on="0" onclick="toggleStream(this)">СТАРТ ПОТОКА</button>
-</form>
-<div class="note">Циклический кадр 0x4A2 шлётся с этим периодом (СТОП ПОТОКА ставит его на паузу),
-нажатие кнопки - сразу, даже на паузе. Раскладка по дизасму: d0 = код кнопки,
-d1 = (счётчик&lt;&lt;4)|state, d2 = XOR, DLC 8.</div>
-<div>
-<button onclick="cc(this,'01')">01 CC ON</button>
-<button onclick="cc(this,'02')">02 SL ON</button>
-<button onclick="cc(this,'04')">04 СБРОС</button>
-<button class="b2" onclick="cc(this,'08')">08 ?</button>
-<button class="b2" onclick="cc(this,'10')">10 ?</button>
-<button class="b2" onclick="cc(this,'20')">20 ?</button>
+<div id="panel">
+ <div class="pcol">
+  <div class="pbtn" onclick="sendk('cc')">CC ON</div>
+  <div class="pbtn" onclick="sendk('sl')">SL ON</div>
+  <div class="pbtn" onclick="sendk('off')">OFF</div>
+ </div>
+ <div class="pcol">
+  <div class="pbtn" onclick="sendk('set')">SET</div>
+  <div class="pbtn" onclick="sendk('plus')">+ 5</div>
+  <div class="pbtn" onclick="sendk('minus')">&#8722; 5</div>
+ </div>
+ <div class="pcol">
+  <div id="ind"></div>
+  <div id="speed">0</div>
+  <div id="pstate">поток: остановлен</div>
+ </div>
 </div>
-<div id="mmctx" style="font-family:monospace;background:#1c1c1c;padding:6px;border-radius:6px;margin:6px 0">TX 4A2 [00 00 00 00 00 00 00 00]</div>
-<div id="mmcstat">счётчик: 0 state: 00 период: 700 мс TX: 0 поток: остановлен</div>
-
-<h3>Период отправки</h3>
-<form onsubmit="saveP();return false">
-период, мс: <input id="period" value="700" size="6" maxlength="6">
-<button id="pbtn">СОХРАНИТЬ</button>
+<div style="margin:8px 0">
 <button id="sbtn" class="b2" data-on="0" onclick="toggleStream(this)">СТАРТ ПОТОКА</button>
-</form>
-<div class="note">Один период на всё, что мы транслируем в машину: кнопки панели
-шлются пачками с этим интервалом. По умолчанию 700 мс - впишите своё число
-и нажмите СОХРАНИТЬ. DLC везде 8 - фиксировано, в веб-версии не меняется.</div>
+<button id="pkbtn" class="b2" onclick="togglePkt()">ПАКЕТ: <span id="pkten">ВЫКЛ</span></button>
+<button id="dmbtn" class="b2" onclick="toggleDemo()">DEMO</button>
+</div>
+<div id="demoWin" style="display:none">
+<div class="note">DEMO-окно активации. HardCode: <span id="dHc" class="mono">--</span></div>
+<div id="line" class="mono">&nbsp;</div>
+<div id="kb">
+<button class="kbtn" onclick="key('1')">1</button>
+<button class="kbtn" onclick="key('2')">2</button>
+<button class="kbtn" onclick="key('3')">3</button>
+<button class="kbtn" onclick="key('4')">4</button>
+<button class="kbtn" onclick="key('5')">5</button>
+<button class="kbtn" onclick="key('6')">6</button>
+<button class="kbtn" onclick="key('7')">7</button>
+<button class="kbtn" onclick="key('8')">8</button>
+<button class="kbtn" onclick="key('9')">9</button>
+<button class="kbtn" onclick="key('bk')">&larr;</button>
+<button class="kbtn" onclick="key('0')">0</button>
+</div>
+</div>
+<div class="note">Один период на всё, что мы транслируем в машину: 700 мс по умолчанию (SPIFFS),
+кнопки шлются пачками с этим интервалом. Пакет DLL включается кнопкой ПАКЕТ - своё эхо 4A2
+в лог и шлюз не попадает.
 
 <h3>Живой монитор</h3>
 <div class="live">
@@ -1802,10 +1742,6 @@ d1 = (счётчик&lt;&lt;4)|state, d2 = XOR, DLC 8.</div>
 <div><a class="btn" href="/canmode?mode=tx">txmode</a>
 <a class="btn" href="/canmode?mode=rx">rxmode</a></div>
 
-<h3>Окно круиза (MMC)</h3>
-<div><a class="btn" href="/mmc">Окно круиза (MMC)</a>
-<span class="note"> панель модуля ММС: OFF/CC/SL, +/-, живое состояние 35D</span></div>
-
 <h3>Чёрный ящик</h3>
 <div><a class="btn" href="/hc">Чёрный ящик (HardCode)</a>
 <span class="note"> UDS 22 00 90: активация и код оборудования</span></div>
@@ -1815,7 +1751,6 @@ d1 = (счётчик&lt;&lt;4)|state, d2 = XOR, DLC 8.</div>
 <span class="note"> заливка .bin прямо с телефона/ноутбука по Wi-Fi</span></div>
 
 <script>
-var periodSet=false;var periodSet2=false;
 function cc(btn,v){
  btn.classList.add('sent');
  setTimeout(function(){btn.classList.remove('sent')},5000);
@@ -1825,15 +1760,7 @@ function cc(btn,v){
  bn.textContent='ЖДУ РЕАКЦИЮ на 4A2 00 '+v+' ...';
  fetch('/cc?b='+v);
 }
-function saveP(id){
- if(!id)id='period';
- var p=parseInt(document.getElementById(id).value,10);
- if(!(p>=20&&p<=100000)){alert('период: 20..100000 мс');return}
- fetch('/period?p='+p).then(function(){
-  document.getElementById('pbtn').classList.add('sent');
-  setTimeout(function(){document.getElementById('pbtn').classList.remove('sent')},2000);
- });
-}
+
 function upd(){
  fetch('/evdata').then(r=>r.text()).then(t=>{document.getElementById('ev').textContent=t});
 }
@@ -1851,19 +1778,10 @@ function testLamps(){
  setTimeout(function(){lamps(false,false,false)},2000);}
 function liveupd(){
 fetch('/live').then(r=>r.json()).then(j=>{
- if(!periodSet){document.getElementById('period').value=j.period;periodSet=true;}
  var sb=document.getElementById('sbtn');
  if(sb){sb.setAttribute('data-on',j.stream?'1':'0');
   sb.textContent=j.stream?'СТОП ПОТОКА':'СТАРТ ПОТОКА';
   sb.className=j.stream?'b3':'b2';}
- var sb2=document.getElementById('sbtn2');
- if(sb2){sb2.setAttribute('data-on',j.stream?'1':'0');
-  sb2.textContent=j.stream?'СТОП ПОТОКА':'СТАРТ ПОТОКА';
-  sb2.className=j.stream?'b3':'b2';}
- if(!periodSet2){document.getElementById('period2').value=j.period;periodSet2=true;}
- document.getElementById('mmctx').textContent='TX 4A2 ['+j.fhex+']';
- document.getElementById('mmcstat').textContent='счётчик: '+j.cnt+' state: '+j.mst+
-  ' период: '+j.period+' мс TX: '+j.txc+' поток: '+(j.stream?'идёт':'остановлен');
  document.getElementById('lv_brk').textContent=j.brake?'НАЖАТ':'нет';
  document.getElementById('lv_b4').textContent=j.seen?('0x'+j.b4):'--';
  document.getElementById('lv_tx').textContent=j.tx?'TX':'rx';
@@ -1898,6 +1816,21 @@ function toggleStream(el){
  el.textContent=to==='1'?'СТОП ПОТОКА':'СТАРТ ПОТОКА';
  el.className=to==='1'?'b3':'b2';
  fetch('/stream?on='+to).then(r=>r.text()).then(t=>liveupd());}
+function sendk(k){fetch('/mmcbtn?k='+k);}
+var pktOn=false,demoOpen=false,keyBuf='';
+function togglePkt(){fetch('/mmcpkt').then(r=>r.text()).then(t=>{
+ pktOn=(t==='1');document.getElementById('pkten').textContent=pktOn?'ВКЛ':'ВЫКЛ';});}
+function toggleDemo(){demoOpen=!demoOpen;
+ document.getElementById('demoWin').style.display=demoOpen?'block':'none';}
+function key(c){if(c==='bk'){keyBuf=keyBuf.slice(0,-1);}else{keyBuf+=c;}
+ document.getElementById('line').textContent=keyBuf||'\u00A0';}
+function mmcupd(){fetch('/mmcstate').then(r=>r.json()).then(j=>{
+ document.getElementById('ind').style.background=j.gw?'#0c0':'#445';
+ document.getElementById('speed').textContent=j.spd;
+ document.getElementById('pstate').textContent=(j.stream?'поток: идёт':'поток: остановлен')+
+  (j.pkten?' \u00b7 пакет ВКЛ':'');
+ if(demoOpen)document.getElementById('dHc').textContent='HardCode: '+j.hc;});}
+setInterval(mmcupd,500);
 setInterval(upd,2000);setInterval(liveupd,500);
 upd();liveupd();
 </script>
@@ -2376,7 +2309,7 @@ void setup() {
   Serial.begin(115200);
   delay(300);
   Serial.println();
-  Serial.println("=== CAN-логгер Гранта v31.9.2 (MMC + круиз + чёрный ящик) ===");
+  Serial.println("=== CAN-логгер Гранта v31.9.3 (MMC + круиз + чёрный ящик) ===");
 
   spiffsOk = SPIFFS.begin(true);
   if (spiffsOk) {
@@ -2458,10 +2391,9 @@ void setup() {
   server.on("/hc", handleHcPage);
   server.on("/hcstate", handleHcState);
   server.on("/hcnow", handleHcNow);
-  // v31.8: окно круиза MMC - отдельная вкладка (как /hc и /ota)
-  server.on("/mmc", handleMmcPage);
   server.on("/mmcstate", handleMmcState);
   server.on("/mmcbtn", handleMmcBtn);
+  server.on("/mmcpkt", handleMmcPkt);   // v31.9.3: тумблер пакета
   server.on("/mmcset", handleMmcSet);
   // v27: веб-обновление прошивки
   server.on("/ota", HTTP_GET, handleOtaPage);
@@ -2469,8 +2401,8 @@ void setup() {
   server.onNotFound([]() { server.send(404, "text/plain; charset=utf-8", "нет такой страницы"); });
   server.begin();
 
-  pushEvent(spiffsOk ? "Модуль загружен: v31.9.2 (MMC-окно + круиз + чёрный ящик), SPIFFS: OK"
-                     : "Модуль загружен: v31.9.2 (MMC-окно + круиз + чёрный ящик), !!! SPIFFS НЕ СМОНТИРОВАН");
+  pushEvent(spiffsOk ? "Модуль загружен: v31.9.3 (MMC-окно + круиз + чёрный ящик), SPIFFS: OK"
+                     : "Модуль загружен: v31.9.3 (MMC-окно + круиз + чёрный ящик), !!! SPIFFS НЕ СМОНТИРОВАН");
 }
 
 void loop() {
@@ -2530,7 +2462,6 @@ void loop() {
     ccBurstCount++;
     uint8_t bd[8] = {0x00, ccLastByte, 0, 0, 0, 0, 0, 0};
     doSendFrame(0x4A2, 8, bd);
-    mmcSendButton(ccLastByte);   // v31.3: MMC-кадр с тем же счётчиком mmcCnt
   }
   if (ccBurst && (!txMode || ccReaction || millis() >= ccWaitUntil ||
                   ccBurstCount >= CC_BURST_MAX)) {
