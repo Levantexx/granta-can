@@ -22,10 +22,10 @@
 
 // ----------------------------- настройки -----------------------------------
 #define FW_VERSION    "2.5"
-#define WIFI_AP_NAME  "Granta-CAN"
-#define WIFI_AP_PASS  "granta2024"
-#define TWAI_TX_PIN   4        // ESP32 TX -> TXD трансивера (как в 2.2/2.3)
-#define TWAI_RX_PIN   5        // ESP32 RX -> RXD трансивера
+#define WIFI_AP_NAME  "CANGR"
+#define WIFI_AP_PASS  "granta2026"
+#define TWAI_TX_PIN   16        // ESP32 TX -> TXD трансивера (как в 2.2/2.3)
+#define TWAI_RX_PIN   17        // ESP32 RX -> RXD трансивера
 #define LOG_FILE      "/log.csv"
 
 #define GATES_ENABLE  0        // 0 = кнопки шлются безусловно
