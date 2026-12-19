@@ -442,7 +442,12 @@ void setup() {
   g.rx_queue_len = 128;     // приём переживает флаш без потерь
   g.tx_queue_len = 8;
   twai_timing_config_t t = TWAI_TIMING_CONFIG_500KBITS();
-  twai_filter_config_t f = TWAI_FILTER_CONFIG_ACCEPT_ALL;
+  twai_filter_config_t f = {
+    .acceptance_code = 0,
+    .acceptance_mask = 0xFFFFFFFF,   // все биты don't care — принимать все кадры
+    .single_filter = true
+};
+
   twai_driver_install(&g, &t, &f);
   twai_start();
 
