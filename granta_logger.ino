@@ -1,6 +1,17 @@
 // ============================================================
 // CAN-логгер Лада Гранта (М74CAN): ESP32-S3 + Wi-Fi + TWAI 500 кбит/с
 //
+// ВЕРСИЯ 31.9.4 - лампы состояния круиза на панели MMC + отклик кнопок:
+//   * панель: строки-лампы "Cruise on" (жёлтая, 0x40) и "SL" (оранжевая,
+//     0x80) - состояние из 0x35D, как на старой странице /mmc (v31.8);
+//     при переносе панели на главную (31.9.3) их не было, индикатор #ind
+//     подсвечивается только шлюзом пакета DLL - при нажатии кнопок круиза
+//     на панели ничего не зажигалось;
+//   * sendk (кнопки панели MMC) сразу ставит "ЖДУ РЕАКЦИЮ на 4A2 00 XX"
+//     в баннере Живого монитора и "последнюю кнопку" - как Панель круиза;
+//   * mmcupd обновляет лампы панели из /mmcstate каждые 500 мс;
+//   * версия: 31.9.4.
+//
 // ВЕРСИЯ 31.9.3 - панель MMC на главной + гейт пакета + отсечение эха:
 //   * страница /mmc удалена целиком: панель ММС (CC/SL/OFF/SET/+/-,
 //     индикатор, скорость, DEMO-окно с клавиатурой) перенесена на главную,
@@ -1602,7 +1613,7 @@ void handleRoot() {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Гранта CAN v31.9.3</title>
+<title>Гранта CAN v31.9.4</title>
 <style>
 body{font-family:"PT Sans",Arial,sans-serif;margin:0 auto;max-width:560px;
 padding:12px 14px 40px;background:#14141a;color:#ddd}
@@ -1644,7 +1655,7 @@ user-select:none;text-align:center;font-size:15px}
 </style>
 </head>
 <body>
-<h2>Гранта CAN v31.9.3 - круиз + MMC</h2>
+<h2>Гранта CAN v31.9.4 - круиз + MMC</h2>
 
 <h3>Круиз-модуль (MMC)</h3>
 <div id="panel">
@@ -1659,6 +1670,8 @@ user-select:none;text-align:center;font-size:15px}
   <div class="pbtn" onclick="sendk('minus')">&#8722; 5</div>
  </div>
  <div class="pcol">
+  <div class="lamp y" id="p_cc">Cruise on</div>
+  <div class="lamp o" id="p_sl">SL</div>
   <div id="ind"></div>
   <div id="speed">0</div>
   <div id="pstate">поток: остановлен</div>
@@ -1816,7 +1829,12 @@ function toggleStream(el){
  el.textContent=to==='1'?'СТОП ПОТОКА':'СТАРТ ПОТОКА';
  el.className=to==='1'?'b3':'b2';
  fetch('/stream?on='+to).then(r=>r.text()).then(t=>liveupd());}
-function sendk(k){fetch('/mmcbtn?k='+k);}
+var KC={cc:'01',sl:'02',off:'04',set:'08',plus:'10',minus:'20'};
+function sendk(k){fetch('/mmcbtn?k='+k);
+ var v=KC[k]||'--';
+ var ll=document.getElementById('lv_last');if(ll)ll.textContent=v;
+ var bn=document.getElementById('lv_banner');
+ if(bn){bn.className='wait';bn.textContent='ЖДУ РЕАКЦИЮ на 4A2 00 '+v+' ...';}}
 var pktOn=false,demoOpen=false,keyBuf='';
 function togglePkt(){fetch('/mmcpkt').then(r=>r.text()).then(t=>{
  pktOn=(t==='1');document.getElementById('pkten').textContent=pktOn?'ВКЛ':'ВЫКЛ';});}
@@ -1826,6 +1844,8 @@ function key(c){if(c==='bk'){keyBuf=keyBuf.slice(0,-1);}else{keyBuf+=c;}
  document.getElementById('line').textContent=keyBuf||'\u00A0';}
 function mmcupd(){fetch('/mmcstate').then(r=>r.json()).then(j=>{
  document.getElementById('ind').style.background=j.gw?'#0c0':'#445';
+ var pc=document.getElementById('p_cc');if(pc)pc.className='lamp y'+(j.lamp?' on':'');
+ var ps=document.getElementById('p_sl');if(ps)ps.className='lamp o'+(j.lim?' on':'');
  document.getElementById('speed').textContent=j.spd;
  document.getElementById('pstate').textContent=(j.stream?'поток: идёт':'поток: остановлен')+
   (j.pkten?' \u00b7 пакет ВКЛ':'');
@@ -2309,7 +2329,7 @@ void setup() {
   Serial.begin(115200);
   delay(300);
   Serial.println();
-  Serial.println("=== CAN-логгер Гранта v31.9.3 (MMC + круиз + чёрный ящик) ===");
+  Serial.println("=== CAN-логгер Гранта v31.9.4 (MMC + круиз + чёрный ящик) ===");
 
   spiffsOk = SPIFFS.begin(true);
   if (spiffsOk) {
@@ -2401,8 +2421,8 @@ void setup() {
   server.onNotFound([]() { server.send(404, "text/plain; charset=utf-8", "нет такой страницы"); });
   server.begin();
 
-  pushEvent(spiffsOk ? "Модуль загружен: v31.9.3 (MMC-окно + круиз + чёрный ящик), SPIFFS: OK"
-                     : "Модуль загружен: v31.9.3 (MMC-окно + круиз + чёрный ящик), !!! SPIFFS НЕ СМОНТИРОВАН");
+  pushEvent(spiffsOk ? "Модуль загружен: v31.9.4 (MMC-окно + круиз + чёрный ящик), SPIFFS: OK"
+                     : "Модуль загружен: v31.9.4 (MMC-окно + круиз + чёрный ящик), !!! SPIFFS НЕ СМОНТИРОВАН");
 }
 
 void loop() {
