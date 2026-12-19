@@ -28,16 +28,15 @@ jobs:
           arduino-cli config set board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
           arduino-cli core update-index
           arduino-cli core install esp32:esp32
-
-            - name: Сборка прошивки
+          
+      - name: Сборка прошивки
         run: |
           mkdir -p granta_logger
           cp granta_logger.ino mmc_core.h granta_logger/
           arduino-cli compile --fqbn esp32:esp32:esp32s3 granta_logger --export-binaries
 
-
       - name: Публикация .bin
         uses: actions/upload-artifact@v4
         with:
           name: granta-firmware-${{ env.VERSION }}
-          path: granta_logger/build/**/*.bin
+          path: granta_logger/build/**/granta_logger.ino.bin
