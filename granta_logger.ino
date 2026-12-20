@@ -1,16 +1,18 @@
 /*
-  Granta CAN — CC 2.5
+  Granta CAN — CC 2.6
   Круиз (эмуляция mmc_can.dll), UDS-диагностика, лог в SPIFFS, OTA через веб-страницу.
   Плата: ESP32. В Arduino IDE выбрать Partition Scheme с OTA-разделом
   (например, "Default 4MB with spiffs") — иначе Update не найдёт место под прошивку.
 
-  CHANGES 2.5 (свод 2.4 + эхо-фикс):
-   * rx_queue_len 64 -> 256 — очередь TWAI больше не переполняется при flush;
-   * TX-кадры (круиз и UDS) пишутся в лог — видно, что реально ушло на шину;
-   * эхо-фильтр 0x4A2: собственные посылки, вернувшиеся в RX, больше не сбрасывают
-     g_permission — слот 10 Гц живёт до настоящего ответа ЭБУ;
-   * планировщик: слот не сгорает, если вентили закрыты;
-   * сброс лога: по заполнению буфера + страховка раз в 2 с.
+  2.6 — ГЛАВНОЕ: формат кадра 0x4A2 переключается с веб-страницы:
+    Формат A (по умолчанию, РАБОЧИЙ — лампы Cruise on/SL загорались в v31.9.4):
+      d0 = 0, код кнопки в d1 (state), d2 = 0 — без счётчика и контрольной суммы,
+      маска держится в потоке до реакции ЭБУ или 15 с (аналог пачки до 20 повторов);
+    Формат B (DLL): маска в d0, (статус|счётчик<<4) в d1, защитный байт 0xF1 в d2,
+      маска сбрасывается после отправки — как в mmc_can.dll.
+  2.5 — эхо-фильтр 0x4A2 (свои кадры побайтно != ответ ЭБУ, слот не закрывается);
+        TX-кадры пишутся в лог; планировщик не сжигает слот при закрытых вентилях.
+  2.4 — rx_queue_len 256, сброс лога по заполнению буфера (2 с — страховка).
 */
 
 #include <WiFi.h>
@@ -63,15 +65,17 @@ int      g_setSpeed = -1;   // уставка из 0x0555 (d1 - 0x28)
 uint32_t tLast35D = 0, tLast2DE = 0, tLastCruiseTx = 0;
 uint32_t g_ecuResp = 0;
 char     g_lastTx[80] = "-";
-uint8_t  g_lastTxBytes[8] = {0}; // последний отправленный круизный кадр — для эхо-фильтра
-uint32_t g_ecuEcho = 0;     // сколько своих кадров 0x4A2 вернулось в RX (эхо)
 uint32_t g_rxCount = 0;     // всего принятых кадров (диагностика RX)
 bool     g_gatesBlocked = false;
 
 // ---------- Круизный кадр 0x4A2 ----------
-uint8_t  g_btnMask = 0;     // маска текущего нажатия
-uint8_t  g_counter = 0;     // счётчик mod 16
+uint8_t  g_btnMask = 0;     // маска текущего нажатия (код кнопки)
+uint8_t  g_counter = 0;     // счётчик mod 16 (формат B)
 bool     g_permission = false; // аналог DAT_10027abc: сбрасывается ответом ЭБУ
+uint8_t  g_fmt = 0;         // формат кадра 0x4A2: 0 = A (рабочий v31.9.4), 1 = B (DLL)
+uint8_t  g_lastTxBytes[8] = {0}; // последний отправленный 4A2 — для отсечения эха
+uint32_t g_echoCnt = 0;     // счётчик эха 0x4A2 (свои кадры, вернувшиеся в RX)
+uint32_t g_btnSince = 0;    // момент нажатия кнопки (формат A: тайм-аут пачки)
 
 // ---------- Лог ----------
 bool     g_rec = false;
@@ -144,7 +148,7 @@ bool canSend(uint32_t id, const uint8_t *d, uint8_t len) {
   m.data_length_code = len;
   for (uint8_t i = 0; i < 8; i++) m.data[i] = (i < len) ? d[i] : 0;
   bool ok = twai_transmit(&m, pdMS_TO_TICKS(20)) == ESP_OK;
-  if (ok) logFrame(millis(), true, (uint16_t)id, len, d); // TX в лог: круиз и UDS
+  if (ok) logFrame(millis(), true, (uint16_t)id, len, d); // TX в лог (CC 2.5)
   return ok;
 }
 
@@ -163,7 +167,6 @@ void mmcCanSend(uint32_t id, const uint8_t *data, uint8_t dlc) {
   }
   if (!canSend(id, data, dlc)) return;
   if (id == CRUISE_ID) {
-    memcpy(g_lastTxBytes, data, 8);   // запомнить для эхо-фильтра
     snprintf(g_lastTx, sizeof(g_lastTx), "%02X %02X %02X %02X %02X %02X %02X %02X",
              data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7]);
     tLastCruiseTx = millis();
@@ -180,19 +183,29 @@ static uint8_t mmcBitIndex(uint8_t bit) {
 // Отправка круизного слота: маска, статус|счётчик, защитный байт.
 // Маска сбрасывается после отправки, счётчик крутится mod 16.
 void cruiseSendNow() {
-  uint8_t stat = g_stD5 & 0x0F;
-  uint8_t b1 = stat | (g_counter << 4);
   uint8_t d[8] = {0};
-  d[0] = g_btnMask;
-  d[1] = b1;
-  d[2] = mmcChecksum(g_btnMask, b1);
+  if (g_fmt == 0) {
+    // Формат A — рабочий формат v31.9.4: код кнопки в d1, d0 и d2 нули.
+    // ЭБУ лампы загорал именно от таких кадров (пачка без суммы и счётчика).
+    d[1] = g_btnMask;
+  } else {
+    // Формат B — формат DLL: маска, статус|счётчик, защитный байт 0xF1.
+    uint8_t stat = g_stD5 & 0x0F;
+    uint8_t b1 = stat | (g_counter << 4);
+    d[0] = g_btnMask;
+    d[1] = b1;
+    d[2] = mmcChecksum(g_btnMask, b1);
+  }
   if (canSend(CRUISE_ID, d, 8)) {
-    memcpy(g_lastTxBytes, d, 8);   // запомнить для эхо-фильтра
     snprintf(g_lastTx, sizeof(g_lastTx), "%02X %02X %02X %02X %02X %02X %02X %02X",
              d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);
+    memcpy(g_lastTxBytes, d, 8);   // для отсечения эха (CC 2.5)
     tLastCruiseTx = millis();
-    g_counter = (g_counter + 1) & 0x0F;
-    g_btnMask = 0;             // как в DLL: маска очищается после отправки
+    if (g_fmt == 1) {
+      g_counter = (g_counter + 1) & 0x0F;
+      g_btnMask = 0;             // DLL: маска очищается после отправки
+    }
+    // Формат A: маску держим до реакции ЭБУ или тайм-аута — см. cruiseScheduler
   }
 }
 
@@ -200,9 +213,7 @@ void cruiseSendNow() {
 // и допуск по битам 0xC0 в d4 статуса 0x35D.
 void cruiseScheduler() {
   uint32_t now = millis();
-  // CC 2.5: метку ставит cruiseSendNow() после успешной отправки —
-  // слот больше не сгорает, когда вентили закрыты
-  if (now - tLastCruiseTx < CRUISE_PERIOD_MS) return;
+  if (now - tLastCruiseTx < CRUISE_PERIOD_MS) return; // метку ставит cruiseSendNow (CC 2.5)
 
 #if BENCH_MODE
   if (g_btnMask) cruiseSendNow();
@@ -214,6 +225,13 @@ void cruiseScheduler() {
   if (!gateOk) return;
   cruiseSendNow();
 #endif
+
+  // Формат A: аналог пачки v31.9.4 (до 20 повторов на 700 мс) —
+  // держим кнопку в потоке, пока ЭБУ не ответит или не выйдет 15 с.
+  if (g_fmt == 0 && g_btnMask && g_btnSince && now - g_btnSince > 15000) {
+    g_btnMask = 0;
+    g_btnSince = 0;
+  }
 }
 #endif // !MMC_CORE_ENABLE
 
@@ -254,16 +272,14 @@ void onCanFrame(uint32_t id, uint8_t len, const uint8_t *d, bool isTx) {
       break;
 
     case 0x4A2: {                 // ответ ЭБУ на наш круизный кадр
-      // CC 2.5 эхо-фильтр: свой кадр вернулся в RX побайтно тем же —
-      // это не ответ ЭБУ. Без фильтра эхо сбрасывало g_permission за 500 мс
-      // и поток слота умирал после 1-2 кадров на нажатие.
-      if (len == 8 && memcmp(d, g_lastTxBytes, 8) == 0) {
-        g_ecuEcho++;
+      if (memcmp(d, g_lastTxBytes, 8) == 0) {   // своё эхо — не ответ ЭБУ (CC 2.5)
+        g_echoCnt++;
         break;
       }
       if (now - tLastCruiseTx < 500) {
         g_ecuResp++;
-        g_permission = false;     // как в DLL: DAT_10027abc сбрасывается
+        g_permission = false;     // настоящий ответ ЭБУ: DAT_10027abc сбрасывается
+        if (g_fmt == 0) { g_btnMask = 0; g_btnSince = 0; } // пачка формата A завершена
       }
     } break;
 
@@ -465,7 +481,7 @@ void logFrame(uint32_t t, bool tx, uint16_t id, uint8_t dlc, const uint8_t *d) {
       g_logLen += (size_t)n;
     }
   }
-  if (g_logLen > sizeof(g_logBuf) - 128) logFlush();
+  if (g_logLen > 2048) logFlush();          // CC 2.4: чаще, буфер не копится до отказа
 }
 
 void logFlush() {
@@ -503,7 +519,7 @@ void recStop() {
 const char PAGE_HTML[] PROGMEM = R"rawliteral(
 <!DOCTYPE html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Гранта CAN — CC 2.5</title><style>
+<title>Гранта CAN — CC 2.6</title><style>
 :root{--bg:#0b0f14;--card:#131a22;--line:#22303e;--tx:#e8eef5;--dim:#8aa0b4;--yel:#ffd54a;--grn:#3ddc84;--red:#ff5252}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:15px/1.45 system-ui,sans-serif}
 .wrap{max-width:760px;margin:0 auto;padding:16px}
@@ -524,7 +540,7 @@ select,input[type=file]{background:#1d2833;color:var(--tx);border:1px solid var(
 .tape{max-height:220px;overflow:auto;background:#0e141b;border:1px solid var(--line);border-radius:8px;padding:8px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;white-space:pre}
 .foot{color:var(--dim);font-size:12px;text-align:center;margin:20px 0}
 </style></head><body><div class="wrap">
-<h1>Гранта CAN <span class="badge">CC 2.5</span></h1>
+<h1>Гранта CAN <span class="badge">CC 2.6</span></h1>
 
 <div class="card"><h2>Панель круиза (MMC)</h2>
 <div class="row">
@@ -534,6 +550,7 @@ select,input[type=file]{background:#1d2833;color:var(--tx);border:1px solid var(
 <button onclick="btn('set')">SET</button>
 <button onclick="btn('plus')">+5</button>
 <button onclick="btn('minus')">&minus;5</button>
+<button id="fmtb" onclick="fmtTgl()">Формат: A</button>
 </div>
 <div class="row" style="margin-top:10px">
 <span class="lamp" id="lC"><b></b>Cruise on</span>
@@ -544,6 +561,7 @@ select,input[type=file]{background:#1d2833;color:var(--tx);border:1px solid var(
 <span>Режим (d5): <span class="mono" id="mode">0</span></span>
 <span>Уставка: <span class="mono" id="spd">&mdash;</span></span>
 <span>Ответов ЭБУ: <span class="mono" id="resp">0</span></span>
+<span>Эхо: <span class="mono" id="echo">0</span></span>
 </div>
 <div class="mono" style="margin-top:8px" id="lasttx">TX 0x4A2: &mdash;</div>
 </div>
@@ -618,12 +636,13 @@ ECU Reset — 11 01, закрывает сеанс штатно, как дела
 
 
 
-<div class="foot">CC 2.5 &middot; ESP32 &middot; TWAI 500 кбит/с</div>
+<div class="foot">CC 2.6 &middot; ESP32 &middot; TWAI 500 кбит/с</div>
 </div>
 <script>
 function el(id){return document.getElementById(id);}
 async function btn(k){try{await fetch('/api/btn?b='+k);}catch(e){}}
 async function uds(c){try{await fetch('/api/uds?c='+c);}catch(e){}}
+async function fmtTgl(){try{await fetch('/api/fmt');}catch(e){}}
 function recTgl(){var b=el('recb');var go=(b.dataset.on=='1')?0:1;
  fetch('/api/rec?go='+go+'&stk='+el('stk').value).then(st).catch(st);}
 function clearLog(){fetch('/api/rec/clear').then(st).catch(st);}
@@ -636,7 +655,9 @@ async function st(){
  el('mode').textContent=s.d5;
  el('spd').textContent=(s.spd>=0)?s.spd+' км/ч':'\u2014';
  el('resp').textContent=s.resp;
- el('lasttx').textContent='TX 0x4A2: '+s.lastTx+(s.blocked?'  (вентили: шина неактивна)':'')+'  · RX: '+s.rx+'  · эхо: '+s.echo+'  · MMC: '+s.mmc;
+ el('echo').textContent=s.echo;
+ el('fmtb').textContent='Формат: '+(s.fmt==0?'A (кнопка в d1)':'B (DLL)');
+ el('lasttx').textContent='TX 0x4A2: '+s.lastTx+(s.blocked?'  (вентили: шина неактивна)':'')+'  · RX: '+s.rx+'  · MMC: '+s.mmc;
  var b=el('recb');
  if(s.rec){b.textContent='Стоп';b.className='red';b.dataset.on='1';}
  else{b.textContent='Старт';b.className='grn';b.dataset.on='0';}
@@ -682,17 +703,24 @@ void webSetup() {
 #if !BENCH_MODE
     blocked[0] = g_gatesBlocked ? '1' : '0';
 #endif
-    char buf[720];
+    char buf[800];
     snprintf(buf, sizeof(buf),
-      "{\"cruiseOn\":%d,\"slOn\":%d,\"brake\":%d,\"d5\":%u,\"spd\":%d,\"resp\":%lu,\"echo\":%lu,"
+      "{\"cruiseOn\":%d,\"slOn\":%d,\"brake\":%d,\"d5\":%u,\"spd\":%d,\"resp\":%lu,\"fmt\":%u,\"echo\":%lu,"
       "\"lastTx\":\"%s\",\"blocked\":%s,\"rx\":%lu,\"rec\":%d,\"cnt\":%lu,\"free\":%lu,\"ovf\":%d,"
       "\"udsSt\":\"%s\",\"udsReq\":\"%s\",\"udsRsp\":\"%s\",\"udsErr\":\"%s\",\"vin\":\"%s\",\"mmc\":\"%s\"}",
       g_cruiseOn ? 1 : 0, g_slOn ? 1 : 0, g_brake ? 1 : 0,
-      g_stD5 & 0x0F, g_setSpeed, (unsigned long)g_ecuResp, (unsigned long)g_ecuEcho,
+      g_stD5 & 0x0F, g_setSpeed, (unsigned long)g_ecuResp,
+      (unsigned)g_fmt, (unsigned long)g_echoCnt,
       g_lastTx, blocked, (unsigned long)g_rxCount, g_rec ? 1 : 0,
       (unsigned long)g_logCount, (unsigned long)(freeB / 1024), g_logOverflow ? 1 : 0,
       udsStateName(), udsLastReq, udsLastRsp, udsErr, udsVin, mmcSt);
     server.send(200, "application/json", buf);
+  });
+
+  server.on("/api/fmt", []() {
+    g_fmt = (g_fmt == 0) ? 1 : 0;
+    if (g_fmt == 0) g_counter = 0;
+    server.send(200, "text/plain", g_fmt ? "B" : "A");
   });
 
   server.on("/api/btn", []() {
@@ -707,6 +735,7 @@ void webSetup() {
       else if (b == "minus") bit = BIT_MINUS;
       if (bit) {
         g_btnMask |= bit;
+        g_btnSince = millis();   // формат A: старт пачки повторов
         g_permission = true;   // как в DLL: нажатие активирует слот
 #if MMC_CORE_ENABLE
         mmcRequestSession();                     // сеанс по требованию
@@ -804,7 +833,7 @@ void setup() {
 
   twai_general_config_t gcfg =
     TWAI_GENERAL_CONFIG_DEFAULT((gpio_num_t)CAN_TX_PIN, (gpio_num_t)CAN_RX_PIN, TWAI_MODE_NORMAL);
-  gcfg.rx_queue_len = 256;   // CC 2.5: 64 хватало на ~130 мс при 100 Гц-трафике
+  gcfg.rx_queue_len = 256;   // CC 2.4: запас на время записи SPIFFS
   twai_timing_config_t tcfg = TWAI_TIMING_CONFIG_500KBITS();
   twai_filter_config_t fcfg = TWAI_FILTER_CONFIG_ACCEPT_ALL();
   esp_err_t e1 = twai_driver_install(&gcfg, &tcfg, &fcfg);
@@ -821,7 +850,7 @@ void setup() {
 #endif
   webSetup();
   server.begin();
-  Serial.println("CC 2.5 запущена");
+  Serial.println("CC 2.6 запущена");
 }
 
 void loop() {
@@ -846,9 +875,8 @@ void loop() {
 #endif
   udsService();
 
-  // периодический сброс буфера лога на SPIFFS (раз в секунду)
+  // периодический сброс буфера лога на SPIFFS (страховка раз в 2 с; основной — по заполнению)
   static uint32_t tFlush = 0;
-  // страховка раз в 2 с: основной сброс — по заполнению буфера в logFrame
   if (g_rec && millis() - tFlush > 2000) {
     tFlush = millis();
     logFlush();
