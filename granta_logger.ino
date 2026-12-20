@@ -1,5 +1,5 @@
 /*
-  Granta CAN — CC 2.3
+  Granta CAN — CC 2.4
   Круиз (эмуляция mmc_can.dll), UDS-диагностика, лог в SPIFFS, OTA через веб-страницу.
   Плата: ESP32. В Arduino IDE выбрать Partition Scheme с OTA-разделом
   (например, "Default 4MB with spiffs") — иначе Update не найдёт место под прошивку.
@@ -187,7 +187,8 @@ void cruiseSendNow() {
 void cruiseScheduler() {
   uint32_t now = millis();
   if (now - tLastCruiseTx < CRUISE_PERIOD_MS) return;
-  tLastCruiseTx = now;
+  // метку НЕ двигаем здесь: cruiseSendNow() проставит её после успешной
+  // отправки — кадр уходит сразу при открытии вентилей, без сдвига на такт
 
 #if BENCH_MODE
   if (g_btnMask) cruiseSendNow();
@@ -782,7 +783,7 @@ void setup() {
 
   twai_general_config_t gcfg =
     TWAI_GENERAL_CONFIG_DEFAULT((gpio_num_t)CAN_TX_PIN, (gpio_num_t)CAN_RX_PIN, TWAI_MODE_NORMAL);
-  gcfg.rx_queue_len = 64;
+  gcfg.rx_queue_len = 256;   // запас на время записи в SPIFFS (было 64 — не хватало на ~130 мс трафика)
   twai_timing_config_t tcfg = TWAI_TIMING_CONFIG_500KBITS();
   twai_filter_config_t fcfg = TWAI_FILTER_CONFIG_ACCEPT_ALL();
   esp_err_t e1 = twai_driver_install(&gcfg, &tcfg, &fcfg);
@@ -799,7 +800,7 @@ void setup() {
 #endif
   webSetup();
   server.begin();
-  Serial.println("CC 2.3 запущена");
+  Serial.println("CC 2.4 запущена");
 }
 
 void loop() {
@@ -824,10 +825,14 @@ void loop() {
 #endif
   udsService();
 
-  // периодический сброс буфера лога на SPIFFS (раз в секунду)
-  static uint32_t tFlush = 0;
-  if (g_rec && millis() - tFlush > 1000) {
-    tFlush = millis();
-    logFlush();
+  // сброс буфера лога: по заполнению (быстро) + страховка по времени
+  if (g_rec && g_logLen > 2048) {
+    logFlush();               // ~полсекунды трафика — буфер не переполняется
+  } else {
+    static uint32_t tFlush = 0;
+    if (g_rec && g_logLen && millis() - tFlush > 2000) {
+      tFlush = millis();
+      logFlush();             // если трафик встал — дольём остаток раз в 2 с
+    }
   }
 }
