@@ -1,5 +1,9 @@
 /*
-  Granta CAN — CC 2.6
+  Granta CAN — CC 2.7
+  2.7 — REPLACE-семантика нажатий (по логу 7): каждое нажатие пишет в d1 ЧИСТЫЙ
+        код кнопки (g_btnMask = bit), без накопления бит от прошлых кнопок;
+        добавлена кнопка СБРОС (btn('zero')) — переводит d1 в 00 (аналог отпускания):
+        ЭБУ трактует биты d1 как УРОВЕНЬ, лампа горит, пока бит есть в слоте.
   Круиз (эмуляция mmc_can.dll), UDS-диагностика, лог в SPIFFS, OTA через веб-страницу.
   Плата: ESP32. В Arduino IDE выбрать Partition Scheme с OTA-разделом
   (например, "Default 4MB with spiffs") — иначе Update не найдёт место под прошивку.
@@ -540,7 +544,7 @@ select,input[type=file]{background:#1d2833;color:var(--tx);border:1px solid var(
 .tape{max-height:220px;overflow:auto;background:#0e141b;border:1px solid var(--line);border-radius:8px;padding:8px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;white-space:pre}
 .foot{color:var(--dim);font-size:12px;text-align:center;margin:20px 0}
 </style></head><body><div class="wrap">
-<h1>Гранта CAN <span class="badge">CC 2.6</span></h1>
+<h1>Гранта CAN <span class="badge">CC 2.7</span></h1>
 
 <div class="card"><h2>Панель круиза (MMC)</h2>
 <div class="row">
@@ -550,6 +554,7 @@ select,input[type=file]{background:#1d2833;color:var(--tx);border:1px solid var(
 <button onclick="btn('set')">SET</button>
 <button onclick="btn('plus')">+5</button>
 <button onclick="btn('minus')">&minus;5</button>
+<button onclick="btn('zero')" style="border-color:#888">СБРОС d1</button>
 <button id="fmtb" onclick="fmtTgl()">Формат: A</button>
 </div>
 <div class="row" style="margin-top:10px">
@@ -733,8 +738,14 @@ void webSetup() {
       else if (b == "set")   bit = BIT_SET;
       else if (b == "plus")  bit = BIT_PLUS;
       else if (b == "minus") bit = BIT_MINUS;
+      if (b == "zero") {           // CC 2.7: СБРОС — d1 в 00 (аналог отпускания кнопки)
+        g_btnMask = 0;
+        g_btnSince = 0;
+        server.send(200, "text/plain", "ok");
+        return;
+      }
       if (bit) {
-        g_btnMask |= bit;
+        g_btnMask = bit;            // CC 2.7: чистый код кнопки, без накопления бит
         g_btnSince = millis();   // формат A: старт пачки повторов
         g_permission = true;   // как в DLL: нажатие активирует слот
 #if MMC_CORE_ENABLE
