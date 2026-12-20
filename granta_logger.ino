@@ -1,283 +1,432 @@
 /*
-  Granta CC 2.10 (fix 3)
-  - исправлено: PAGE_HTML объявлена до первого использования (handleRoot)
-  - исправлено: cfgLoad без fscanf/FILE* — чтение через readStringUntil
-  - canSend возвращает bool; все прототипы наверху
-  - пакеты DLL: 16 байтов -> два кадра 0x4A2 с паузой 500 мкс, CRC = 0x10000 - сумма14
-  - клавиша A (0A): 06 FF = нажать, 00 00 = отпустить; клавиша B (0D) — то же
-  - слот держит маску в d1 как уровень (A=0x01, B=0x04), период настраивается
-  - панель показывает весь d4/d5 в hex
+  ============================================================
+  Lada Granta cruise control emulator — v2.10 rev2
+  ESP32 (S3) · TWAI (driver/twai.h) · формат A · пакет DLL
+  ------------------------------------------------------------
+  - Слот 4A2 каждые cfg.period мс, маска клавиш в d1 как УРОВЕНЬ
+    (A = 0x01, B = 0x04), держится между нажатием и отпусканием.
+  - Пакет кнопки: 16 байтов двумя кадрами 4A2 с паузой 500 мкс,
+    тела из дампа DLL (CRC в телах уже посчитаны дампом).
+  - Один пакет на действие, ретрай убран.
+  - Клавиша A: 0A 06 FF (наж) / 0A 00 00 (отп)
+  - Клавиша B: 0D 06 FF (наж) / 0D 00 00 (отп)
+  - Кадр-заголовок пакета: 00 00 00 00 07 E0 05 2F
+  - Панель читает 0x35D: d4 (0x80 ON-жёлтый, 0x40 SL,
+    0x01/0x02 FIX-зелёный — гипотеза) и d5, весь байт в hex.
+  - Эхо-фильтр: собственные TX 4A2 не считаются приёмом.
+  - ОЗУ-лог (1000 кадров) -> SPIFFS при заполнении, /dump для выгрузки.
+  - Все прототипы объявлены до использования (CI/arduino-cli 4.0.0).
+  ============================================================
 */
+
 #include <WiFi.h>
 #include <WebServer.h>
 #include <SPIFFS.h>
-#include "driver/can.h"
+#include "driver/twai.h"
 
-// ---------- прототипы (наверху, порядок функций больше не важен) ----------
-bool  canSend(uint32_t id, const uint8_t *data, uint8_t len);
-void  pktSendEvent(uint8_t type, const uint8_t *body);
-void  cruiseSendNow();
-void  cfgLoad();
-void  cfgSave();
-void  handleRoot();
-void  handleCmd();
-void  handleDump();
-void  parse35D(const uint8_t *d);
-String pageHtml();
+// ------------------- пины (правь под свою схему) -------------------
+#define CAN_TX_PIN  GPIO_NUM_5
+#define CAN_RX_PIN  GPIO_NUM_4
 
-// ---------- состояние 35D для панели ----------
-volatile uint8_t g_lastD4 = 0, g_lastD5 = 0;
-void parse35D(const uint8_t *d) { g_lastD4 = d[4]; g_lastD5 = d[5]; }
+// ------------------- константы шины -------------------
+#define CRUISE_ID   0x4A2   // наш TX: кнопки + слот
+#define STATUS_ID   0x35D   // ЭБУ: состояние ламп
+#define SPEED_ID    0x555   // ЭБУ: скорость при фиксации
 
-// ---------- конфиг ----------
+#define MASK_A      0x01    // слот: клавиша A (CC)
+#define MASK_B      0x04    // слот: клавиша B (SL)
+
+// ------------------- прототипы (ВСЕ, до кода) -------------------
+bool    canSend(uint16_t id, const uint8_t *d, uint8_t dlc);
+bool    isEcho(const uint8_t *d);
+void    canInit();
+void    pktSendFrames(const uint8_t *body);
+void    pktSendEvent(uint8_t key, bool press);
+void    pktSendRaw42(uint8_t val);
+void    pktSendE3();
+void    slotSend();
+void    tickSlot();
+void    pumpCan();
+void    logFrame(char dir, uint16_t id, const uint8_t *d, uint8_t dlc);
+void    logFlush(bool force);
+void    cfgLoad();
+void    cfgSave();
+void    netStart();
+void    handleRoot();
+void    handleApi();
+void    handleDump();
+String  jsonStatus();
+
+// ------------------- страница (объявлена ДО handleRoot) -------------------
+static const char PAGE_HTML[] PROGMEM = R"HTML(<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Granta CC 2.10</title><style>
+body{background:#111;color:#ddd;font-family:monospace;margin:16px}
+h2{color:#9cf;margin:12px 0 6px}
+button{display:block;width:100%;margin:4px 0;padding:12px;font-size:17px;border-radius:8px;
+border:1px solid #555;background:#222;color:#eee}
+button:active{background:#4a4}
+.bA{border-color:#e80}.bB{border-color:#08f}
+.row{display:flex;gap:6px}.row button{flex:1}
+input[type=number]{width:90px;background:#222;color:#eee;border:1px solid #555;padding:8px}
+.tg{display:flex;justify-content:space-between;align-items:center;margin:6px 0}
+.tg button{width:auto;padding:10px 18px}
+.ok{color:#7f7}.off{color:#f88}
+.box{border:1px solid #444;border-radius:8px;padding:10px;margin:8px 0}
+.lamp{display:inline-block;width:16px;height:16px;border-radius:50%;border:1px solid #666;margin-right:4px;vertical-align:middle}
+.lOn{background:#fa0}.lOff{background:#333}
+small{color:#888}
+</style></head><body>
+<h2>Granta CC 2.10</h2>
+<div class="box">
+<span class="lamp" id="lON"></span>ON жёлтая (d4=0x80) &nbsp;
+<span class="lamp" id="lSL"></span>SL (d4=0x40) &nbsp;
+<span class="lamp" id="lFX"></span>FIX зелёная (d4 0x01/0x02)<br>
+<small>d4=<span id="d4">--</span> d5=<span id="d5">--</span> 555=<span id="c555">-</span></small><br>
+<small>пакетов: <span id="pk">0</span>, эхо: <span id="ec">0</span>, период слота: <span id="per">100</span> мс</small>
+</div>
+<h2>Клавиша A (CC?)</h2>
+<div class="row"><button class="bA" onclick="cmd('ap')">НАЖАТЬ</button><button onclick="cmd('ar')">ОТПУСТИТЬ</button></div>
+<h2>Клавиша B (SL?)</h2>
+<div class="row"><button class="bB" onclick="cmd('bp')">НАЖАТЬ</button><button onclick="cmd('br')">ОТПУСТИТЬ</button></div>
+<h2>Тестовые кадры</h2>
+<div class="row"><button onclick="cmd('e3')">E3</button>
+<button onclick="cmd('r42')">42 07 xx</button>
+<input type="number" id="v42" value="7" min="0" max="255" style="width:70px"></div>
+<h2>Настройки</h2>
+<div class="tg"><span>Слот</span><button id="tSlot" onclick="cmd('slot')">?</button></div>
+<div class="tg"><span>Пакет DLL</span><button id="tPkt" onclick="cmd('pkt')">?</button></div>
+<div class="tg"><span>Период слота, мс</span><input type="number" id="perIn" value="100" onchange="cmd('per')"></div>
+<div class="tg"><span>Лог (CSV)</span><a href="/dump"><button style="width:auto;padding:10px 18px">Скачать</button></a></div>
+<script>
+async function cmd(c){
+ let u='/api?c='+c;
+ if(c=='r42'){u+='&v='+document.getElementById('v42').value;}
+ if(c=='per'){u+='&v='+document.getElementById('perIn').value;}
+ await fetch(u);poll();
+}
+async function poll(){
+ try{let r=await(await fetch('/api')).json();
+  document.getElementById('d4').textContent=r.d4;
+  document.getElementById('d5').textContent=r.d5;
+  document.getElementById('c555').textContent=r.s555;
+  document.getElementById('pk').textContent=r.pk;
+  document.getElementById('ec').textContent=r.ec;
+  document.getElementById('per').textContent=r.per;
+  document.getElementById('perIn').value=r.per;
+  set('lON',r.on);set('lSL',r.sl);set('lFX',r.fx);
+  tog('tSlot',r.slot);tog('tPkt',r.pkt);
+ }catch(e){}
+}
+function set(id,v){document.getElementById(id).className='lamp '+(v?'lOn':'lOff');}
+function tog(id,v){let e=document.getElementById(id);
+ e.textContent=v?'ВКЛ':'ВЫКЛ';e.className=v?'ok':'off';}
+poll();setInterval(poll,1000);
+</script></body></html>)HTML";
+
+// ------------------- конфиг -------------------
 struct Cfg {
-  bool slotOn;
-  bool pktOn;
-  uint32_t slotPeriod;   // мс
+  uint8_t slotOn;
+  uint8_t pktOn;
+  uint32_t period;
+  char ssid[33];
+  char pass[65];
 };
-Cfg cfg = { true, true, 100 };
+Cfg cfg = { 1, 1, 100, "", "" };
 
-const char *CFG_PATH = "/cc_cfg.txt";
+// ------------------- состояние -------------------
+WebServer server(80);
 
-// ---------- CAN ----------
-#define CRUISE_ID 0x4A2
-const uint32_t STAT_ID = 0x35D;
+uint8_t  slotMask   = 0;      // текущий уровень клавиш в слоте
+bool     g_seen555  = false;
+uint16_t g_lastD4   = 0;      // d4 кадра 0x35D
+uint16_t g_lastD5   = 0;      // d5 кадра 0x35D
+uint32_t g_pktCnt   = 0;      // отправлено пакетов
+uint32_t g_echoCnt  = 0;      // пойманных эхо
+uint32_t g_rx555    = 0;      // кадров 0x555
 
-// маски клавиш в слоте (d1)
-const uint8_t MASK_A = 0x01;
-const uint8_t MASK_B = 0x04;
+// эхо-фильтр: последние TX 4A2
+struct EchoRec { uint32_t t; uint8_t d[8]; bool used; };
+EchoRec echoBuf[6];
+uint8_t echoIdx = 0;
 
-uint8_t slotMask = 0;          // текущий уровень в потоке
-uint32_t lastSlotMs = 0;
-uint32_t pktCount = 0;
-uint32_t echoCount = 0;
-uint32_t txCount = 0;
-bool lastKeyA = false, lastKeyB = false;
+// ОЗУ-лог: 1000 кадров
+struct LogRec { uint32_t t; uint8_t dir; uint8_t dlc; uint16_t id; uint8_t d[8]; };
+LogRec logBuf[1000];
+uint16_t logHead = 0;
+uint16_t logCnt  = 0;
 
-// ---------- ОЗУ-лог ----------
-const size_t LOG_MAX = 16000;
-char    *g_logbuf = nullptr;
-size_t   g_loglen = 0;
-const char *DUMP_PATH = "/logdump.txt";
+const uint8_t PKT_F1[8]   = {0x00,0x00,0x00,0x00,0x07,0xE0,0x05,0x2F};
+const uint8_t BODY_A_P[8] = {0x00,0x0A,0x06,0xFF,0xAA,0xAA,0xFC,0x82};
+const uint8_t BODY_A_R[8] = {0x00,0x0A,0x00,0x00,0xAA,0xAA,0xFD,0x87};
+const uint8_t BODY_B_P[8] = {0x00,0x0D,0x06,0xFF,0xAA,0xAA,0xFC,0x7F};
+const uint8_t BODY_B_R[8] = {0x00,0x0D,0x00,0x00,0xAA,0xAA,0xFD,0x84};
 
-void logFrame(const char *dir, uint32_t id, const uint8_t *d, uint8_t len) {
-  if (!g_logbuf) return;
-  char line[96];
-  int n = snprintf(line, sizeof(line), "%lu,%s,%lX,", (unsigned long)millis(), dir, (unsigned long)id);
-  for (uint8_t i = 0; i < len && n < (int)sizeof(line) - 4; i++) n += snprintf(line + n, sizeof(line) - n, "%02X,", d[i]);
-  if (n > 0 && line[n - 1] == ',') n--;
-  n += snprintf(line + n, sizeof(line) - n, "\n");
-  if (g_loglen + n > LOG_MAX) {
-    // выгрузка на SPIFFS только при заполнении
-    File f = SPIFFS.open(DUMP_PATH, FILE_APPEND);
-    if (f) { f.write((const uint8_t*)g_logbuf, g_loglen); f.close(); }
-    g_loglen = 0;
+// ================= CAN =================
+void canInit() {
+  twai_general_config_t g = TWAI_GENERAL_CONFIG_DEFAULT(
+      (gpio_num_t)CAN_TX_PIN, (gpio_num_t)CAN_RX_PIN, TWAI_MODE_NORMAL);
+  twai_timing_config_t t = TWAI_TIMING_CONFIG_500KBITS();
+  twai_filter_config_t f = TWAI_FILTER_CONFIG_ACCEPT_ALL();
+  if (twai_driver_install(&g, &t, &f) == ESP_OK) {
+    twai_start();
+    Serial.println("[CAN] TWAI started, 500 kbps");
+  } else {
+    Serial.println("[CAN] TWAI install FAILED");
   }
-  memcpy(g_logbuf + g_loglen, line, n);
-  g_loglen += n;
 }
 
-// ---------- CAN ----------
-bool canSend(uint32_t id, const uint8_t *data, uint8_t len) {
+bool canSend(uint16_t id, const uint8_t *d, uint8_t dlc) {
   twai_message_t m;
   m.identifier = id;
-  m.extd = 0; m.rtr = 0; m.data_length_code = len;
-  for (uint8_t i = 0; i < len; i++) m.data[i] = data[i];
-  logFrame("TX", id, data, len);
-  txCount++;
-  return twai_transmit(&m, pdMS_TO_TICKS(20)) == ESP_OK;
+  m.extd = 0;
+  m.rtr = 0;
+  m.data_length_code = dlc;
+  for (uint8_t i = 0; i < dlc; i++) m.data[i] = d[i];
+  esp_err_t err = twai_transmit(&m, pdMS_TO_TICKS(20));
+  if (err != ESP_OK) return false;
+  EchoRec *r = &echoBuf[echoIdx];
+  r->t = millis();
+  r->used = true;
+  memcpy(r->d, d, 8);
+  echoIdx = (echoIdx + 1) % 6;
+  logFrame('T', id, d, dlc);
+  return true;
 }
 
-// ---------- пакет DLL ----------
-// pkt16: [00 00 00 00][07 type][body 8][CRC_hi CRC_lo]
-void mmcBuildPacket(uint8_t type, const uint8_t *body, uint8_t dyn11, uint8_t *pkt16) {
-  memset(pkt16, 0, 4);
-  pkt16[4] = 0x07; pkt16[5] = type;
-  memcpy(&pkt16[6], body, 8);
-  if (type == 0xE0 && body[0] == 0x42) pkt16[11] = dyn11; // байт 11 — динамика 42
-  uint32_t s = 0;
-  for (int i = 0; i < 14; i++) s += pkt16[i];
-  uint16_t c = (uint16_t)(0x10000u - s);
-  pkt16[14] = (uint8_t)(c >> 8);
-  pkt16[15] = (uint8_t)(c & 0xFF);
-}
-
-void pktSendEvent(uint8_t type, const uint8_t *body) {
-  uint8_t pkt[16], d1[8], d2[8];
-  mmcBuildPacket(type, body, 0x07, pkt);
-  memcpy(d1, pkt, 8);
-  memcpy(d2, pkt + 8, 8);
-  bool ok = canSend(CRUISE_ID, d1, 8);
-  if (ok) {
-    delayMicroseconds(500);
-    canSend(CRUISE_ID, d2, 8);
-    pktCount++;
+bool isEcho(const uint8_t *d) {
+  uint32_t now = millis();
+  for (uint8_t i = 0; i < 6; i++) {
+    EchoRec *r = &echoBuf[i];
+    if (r->used && (now - r->t) < 120 && memcmp(r->d, d, 8) == 0) return true;
   }
+  return false;
 }
 
-// тела клавиш (из дампа DLL)
-const uint8_t BODY_A_PRESS[8]   = {0x0A, 0x06, 0xFF, 0xAA, 0xAA, 0xAA, 0xFC, 0x82}; // заполнитель CRC пересчитывается
-const uint8_t BODY_A_RELEASE[8] = {0x0A, 0x00, 0x00, 0xAA, 0xAA, 0xAA, 0xFD, 0x87};
-const uint8_t BODY_B_PRESS[8]   = {0x0D, 0x06, 0xFF, 0xAA, 0xAA, 0xAA, 0xFC, 0x7F};
-const uint8_t BODY_B_RELEASE[8] = {0x0D, 0x00, 0x00, 0xAA, 0xAA, 0xAA, 0xFD, 0x84};
-
-void sendKeyA(bool press) { pktSendEvent(0xE0, press ? BODY_A_PRESS : BODY_A_RELEASE); }
-void sendKeyB(bool press) { pktSendEvent(0xE0, press ? BODY_B_PRESS : BODY_B_RELEASE); }
-
-// слот: уровень в d1, держится пока клавиша «нажата» на странице
-void cruiseSendNow() {
-  uint8_t d[8] = {0,0,0,0,0,0,0,0};
-  d[0] = 0x00;                 // формат A: кнопки в d1
-  d[1] = slotMask;
-  canSend(CRUISE_ID, d, 8);
-}
-
-// ---------- RX ----------
-void canTask(void*) {
+void pumpCan() {
   twai_message_t m;
-  for (;;) {
-    if (twai_receive(&m, pdMS_TO_TICKS(50)) == ESP_OK) {
-      if (m.identifier == CRUISE_ID) echoCount++;     // эхо своих
-      if (m.identifier == STAT_ID) parse35D(m.data);
-      logFrame("RX", m.identifier, m.data, m.data_length_code);
+  while (twai_read(&m, 0) == ESP_OK) {
+    if (m.extd) continue;
+    if (m.identifier == STATUS_ID) {
+      if (m.data_length_code > 4) g_lastD4 = m.data[4];
+      if (m.data_length_code > 5) g_lastD5 = m.data[5];
+      logFrame('R', m.identifier, m.data, m.data_length_code);
+    } else if (m.identifier == SPEED_ID) {
+      g_seen555 = true;
+      g_rx555++;
+      logFrame('R', m.identifier, m.data, m.data_length_code);
+    } else if (m.identifier == CRUISE_ID) {
+      if (isEcho(m.data)) { g_echoCnt++; continue; }   // своё эхо — мимо
+      logFrame('R', m.identifier, m.data, m.data_length_code);
+    } else {
+      logFrame('R', m.identifier, m.data, m.data_length_code);
     }
   }
 }
 
-// ---------- конфиг: БЕЗ fscanf / FILE* ----------
-void cfgSave() {
-  File f = SPIFFS.open(CFG_PATH, FILE_WRITE);
-  if (!f) return;
-  f.printf("%u %u %lu\n", (unsigned)cfg.slotOn, (unsigned)cfg.pktOn, (unsigned long)cfg.slotPeriod);
-  f.close();
+// ================= пакеты DLL =================
+// пакет = кадр-заголовок + 500 мкс + тело; один пакет на действие
+void pktSendFrames(const uint8_t *body) {
+  if (!cfg.pktOn) return;
+  canSend(CRUISE_ID, PKT_F1, 8);
+  delayMicroseconds(500);
+  canSend(CRUISE_ID, body, 8);
+  g_pktCnt++;
 }
 
+void pktSendEvent(uint8_t key, bool press) {
+  const uint8_t *body;
+  if (key == 'A') {
+    body = press ? BODY_A_P : BODY_A_R;
+    if (press) slotMask |= MASK_A; else slotMask &= ~MASK_A;
+  } else {
+    body = press ? BODY_B_P : BODY_B_R;
+    if (press) slotMask |= MASK_B; else slotMask &= ~MASK_B;
+  }
+  pktSendFrames(body);
+}
+
+void pktSendRaw42(uint8_t val) {
+  // тело 42 07 xx: CRC по формуле 0x10000 - сумма (проверится выездом)
+  uint16_t sum = 0x42 + 0x07 + val;
+  uint16_t crc = (uint16_t)(0x10000 - sum);
+  uint8_t body[8] = {0x00, 0x42, 0x07, val, 0xAA, 0xAA,
+                     (uint8_t)(crc >> 8), (uint8_t)(crc & 0xFF)};
+  pktSendFrames(body);
+}
+
+void pktSendE3() {
+  // тело E3 FF FF FF — из дампа; CRC уточним по логу выезда
+  uint8_t body[8] = {0x00, 0xE3, 0xFF, 0xFF, 0xFF, 0xAA, 0xAA, 0x00};
+  pktSendFrames(body);
+}
+
+// ================= слот =================
+void slotSend() {
+  uint8_t d[8] = {0x00, slotMask, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+  canSend(CRUISE_ID, d, 8);
+}
+
+uint32_t lastSlotMs = 0;
+void tickSlot() {
+  if (!cfg.slotOn) return;
+  if (millis() - lastSlotMs >= cfg.period) {
+    lastSlotMs = millis();
+    slotSend();
+  }
+}
+
+// ================= лог =================
+void logFrame(char dir, uint16_t id, const uint8_t *d, uint8_t dlc) {
+  LogRec *r = &logBuf[logHead];
+  r->t = millis();
+  r->dir = (dir == 'T') ? 1 : 0;
+  r->dlc = dlc;
+  r->id = id;
+  memcpy(r->d, d, 8);
+  logHead = (logHead + 1) % 1000;
+  if (logCnt < 1000) logCnt++;
+  if (logCnt == 1000) logFlush(false);   // буфер полон — пишем на SPIFFS
+}
+
+void logFlush(bool force) {
+  if (logCnt == 0) return;
+  if (!force && logCnt < 1000) return;
+  File f;
+  const char *name = "/log.csv";
+  if (SPIFFS.exists(name)) {
+    f = SPIFFS.open(name, FILE_APPEND);
+  } else {
+    f = SPIFFS.open(name, FILE_WRITE);
+  }
+  if (!f) { logCnt = 0; return; }
+  uint16_t start = (logCnt == 1000) ? logHead : 0;
+  for (uint16_t n = 0; n < logCnt; n++) {
+    LogRec *r = &logBuf[(start + n) % 1000];
+    f.printf("%lu,%c,%X,%d,", (unsigned long)r->t, r->dir ? 'T' : 'R', r->id, r->dlc);
+    for (uint8_t i = 0; i < r->dlc; i++) f.printf("%02X", r->d[i]);
+    f.println();
+  }
+  f.close();
+  logCnt = 0;
+  logHead = 0;
+}
+
+// ================= конфиг =================
 void cfgLoad() {
-  if (!SPIFFS.exists(CFG_PATH)) { cfgSave(); return; }
-  File f = SPIFFS.open(CFG_PATH, FILE_READ);
+  if (!SPIFFS.exists("/cfg.txt")) return;
+  File f = SPIFFS.open("/cfg.txt", "r");
   if (!f) return;
   String s = f.readString();
   f.close();
-  int a = 0, b = 0;
-  unsigned long p = 0;
-  if (sscanf(s.c_str(), "%d %d %lu", &a, &b, &p) == 3) {
-    cfg.slotOn = a != 0;
-    cfg.pktOn  = b != 0;
-    cfg.slotPeriod = p ? p : 100;
+  unsigned a = 0, b = 0;
+  unsigned long p = 100;
+  char ssid[33] = "", pass[65] = "";
+  if (sscanf(s.c_str(), "%u %u %lu %32s %64s", &a, &b, &p, ssid, pass) >= 3) {
+    cfg.slotOn = a ? 1 : 0;
+    cfg.pktOn  = b ? 1 : 0;
+    cfg.period = (p >= 20 && p <= 5000) ? (uint32_t)p : 100;
+    strncpy(cfg.ssid, ssid, 32); cfg.ssid[32] = 0;
+    strncpy(cfg.pass, pass, 64); cfg.pass[64] = 0;
   }
 }
 
-// ---------- веб ----------
-// PAGE_HTML объявлена ЗДЕСЬ, до handleRoot — фикс ошибки «not declared in this scope»
-const char PAGE_HTML[] PROGMEM = R"HTML(
-<!DOCTYPE html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
-<title>Granta CC 2.10</title><style>
-body{font-family:sans-serif;background:#111;color:#eee;margin:12px}
-button{padding:14px 18px;margin:6px;font-size:18px;border:0;border-radius:8px;background:#2a6;color:#fff}
-button.b{background:#a62}.on{outline:3px solid #ff0}
-.row{margin:8px 0}code{color:#8f8}
-#d4,#d5{font-size:22px;font-weight:bold;color:#ffd}
-</style></head><body>
-<h2>Granta CC 2.10</h2>
-<div class=row>Клавиша A (0A): <button onclick=c('a1')>нажать</button><button class=b onclick=c('a0')>отпустить</button></div>
-<div class=row>Клавиша B (0D): <button onclick=c('b1')>нажать</button><button class=b onclick=c('b0')>отпустить</button></div>
-<div class=row>Служебные: <button onclick=c('e42')>42 07 xx</button> <input id=v size=3 value=07> <button onclick=c('e3')>E3</button></div>
-<hr>
-<div class=row>Слот: <button id=sl onclick=c('sl')></button> Пакет: <button id=pk onclick=c('pk')></button></div>
-<div class=row>Период слота (мс): <input id=per size=5 onchange=c('per')></div>
-<hr>
-<div class=row>d4: <span id=d4>00</span> d5: <span id=d5>00</span></div>
-<div class=row>Пакетов: <span id=pc>0</span> Эхо: <span id=ec>0</span> TX: <span id=tc>0</span></div>
-<div class=row><a href=/dump>выгрузить лог</a></div>
-<script>
-function c(x){fetch('/cmd?v='+x+(x=='per'?'&p='+document.getElementById('per').value:'')).then(r=>r.json()).then(upd)}
-function upd(j){
- document.getElementById('d4').textContent=j.d4;
- document.getElementById('d5').textContent=j.d5;
- document.getElementById('pc').textContent=j.pc;
- document.getElementById('ec').textContent=j.ec;
- document.getElementById('tc').textContent=j.tc;
- var sl=document.getElementById('sl'),pk=document.getElementById('pk');
- sl.textContent=j.sl?'Слот ВКЛ':'Слот ВЫКЛ'; sl.className=j.sl?'on':'b';
- pk.textContent=j.pk?'Пакет ВКЛ':'Пакет ВЫКЛ'; pk.className=j.pk?'on':'b';
- if(!document.getElementById('per').value) document.getElementById('per').value=j.per;
+void cfgSave() {
+  File f = SPIFFS.open("/cfg.txt", "w");
+  if (!f) return;
+  f.printf("%u %u %lu %s %s", cfg.slotOn, cfg.pktOn,
+           (unsigned long)cfg.period, cfg.ssid, cfg.pass);
+  f.close();
 }
-setInterval(()=>fetch('/cmd?v=st').then(r=>r.json()).then(upd),700);
-c('st');
-</script></body></html>
-)HTML";
 
-String pageHtml() { return String(FPSTR(PAGE_HTML)); }
-
-WebServer server(80);
-
+// ================= веб =================
 void handleRoot() {
-  server.send(200, "text/html", pageHtml());
+  String p = PAGE_HTML;
+  server.send(200, "text/html", p);
 }
 
-void handleCmd() {
-  String v = server.arg("v");
-  if (v == "a1") { lastKeyA = true;  slotMask |= MASK_A; if (cfg.pktOn) sendKeyA(true);  }
-  else if (v == "a0") { lastKeyA = false; slotMask &= ~MASK_A; if (cfg.pktOn) sendKeyA(false); }
-  else if (v == "b1") { lastKeyB = true;  slotMask |= MASK_B; if (cfg.pktOn) sendKeyB(true);  }
-  else if (v == "b0") { lastKeyB = false; slotMask &= ~MASK_B; if (cfg.pktOn) sendKeyB(false); }
-  else if (v == "e42") {
-    uint8_t body[8] = {0x42, 0x07, 0x07, 0xAA, 0xAA, 0xAA, 0, 0};
-    if (cfg.pktOn) pktSendEvent(0xE0, body);
+String jsonStatus() {
+  String s = "{";
+  s += "\"d4\":\"0x" + String(g_lastD4, HEX) + "\"";
+  s += ",\"d5\":\"0x" + String(g_lastD5, HEX) + "\"";
+  s += ",\"s555\":" + String(g_rx555);
+  s += ",\"pk\":" + String(g_pktCnt);
+  s += ",\"ec\":" + String(g_echoCnt);
+  s += ",\"slot\":" + String(cfg.slotOn);
+  s += ",\"pkt\":" + String(cfg.pktOn);
+  s += ",\"per\":" + String(cfg.period);
+  s += ",\"on\":" + String((g_lastD4 & 0x80) ? 1 : 0);
+  s += ",\"sl\":" + String((g_lastD4 & 0x40) ? 1 : 0);
+  s += ",\"fx\":" + String((g_lastD4 & 0x03) ? 1 : 0);
+  s += "}";
+  return s;
+}
+
+void handleApi() {
+  if (server.hasArg("c")) {
+    String c = server.arg("c");
+    if (c == "ap") pktSendEvent('A', true);
+    else if (c == "ar") pktSendEvent('A', false);
+    else if (c == "bp") pktSendEvent('B', true);
+    else if (c == "br") pktSendEvent('B', false);
+    else if (c == "e3") pktSendE3();
+    else if (c == "r42") pktSendRaw42((uint8_t)server.arg("v").toInt());
+    else if (c == "slot") { cfg.slotOn ^= 1; cfgSave(); }
+    else if (c == "pkt")  { cfg.pktOn  ^= 1; cfgSave(); }
+    else if (c == "per") {
+      uint32_t p = server.arg("v").toInt();
+      if (p >= 20 && p <= 5000) { cfg.period = p; cfgSave(); }
+    }
   }
-  else if (v == "e3") {
-    uint8_t body[8] = {0xFF, 0xFF, 0xFF, 0xAA, 0xAA, 0xAA, 0, 0};
-    if (cfg.pktOn) pktSendEvent(0xE3, body);
-  }
-  else if (v == "sl") { cfg.slotOn = !cfg.slotOn; cfgSave(); }
-  else if (v == "pk") { cfg.pktOn = !cfg.pktOn; cfgSave(); }
-  else if (v == "per") {
-    long p = server.arg("p").toInt();
-    if (p >= 20 && p <= 1000) { cfg.slotPeriod = p; cfgSave(); }
-  }
-  char b2[3] = {0,0,0};
-  snprintf(b2, sizeof(b2), "%02X", g_lastD4);
-  char b5[3] = {0,0,0};
-  snprintf(b5, sizeof(b5), "%02X", g_lastD5);
-  String j = "{\"d4\":\"" + String(b2) + "\",\"d5\":\"" + String(b5) +
-             "\",\"pc\":" + String(pktCount) + ",\"ec\":" + String(echoCount) +
-             ",\"tc\":" + String(txCount) +
-             ",\"sl\":" + String(cfg.slotOn ? 1 : 0) + ",\"pk\":" + String(cfg.pktOn ? 1 : 0) +
-             ",\"per\":" + String(cfg.slotPeriod) + "}";
-  server.send(200, "application/json", j);
+  server.send(200, "application/json", jsonStatus());
 }
 
 void handleDump() {
-  File f = SPIFFS.open(DUMP_PATH, FILE_READ);
-  if (!f) { server.send(200, "text/plain", "(нет дампа)"); return; }
+  server.sendHeader("Content-Disposition", "attachment; filename=granta_log.csv");
+  if (!SPIFFS.exists("/log.csv")) {
+    server.send(200, "text/csv", "empty");
+    return;
+  }
+  File f = SPIFFS.open("/log.csv", "r");
   server.streamFile(f, "text/csv");
   f.close();
 }
 
-// ---------- setup / loop ----------
+// ================= WiFi =================
+void netStart() {
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.softAP("GrantaCC", "12345678");
+  if (strlen(cfg.ssid) > 0) {
+    WiFi.begin(cfg.ssid, cfg.pass);
+    uint32_t t0 = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - t0 < 6000) delay(200);
+  }
+  Serial.print("[NET] AP: GrantaCC / http://");
+  Serial.println(WiFi.softAPIP());
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.print("[NET] STA: http://");
+    Serial.println(WiFi.localIP());
+  }
+}
+
+// ================= setup / loop =================
 void setup() {
   Serial.begin(115200);
-  g_logbuf = (char*)malloc(LOG_MAX);
-  SPIFFS.begin(true);
+  delay(300);
+  if (!SPIFFS.begin(true)) Serial.println("[FS] SPIFFS fail");
   cfgLoad();
-  twai_general_config_t gc = TWAI_GENERAL_CONFIG_DEFAULT(GPIO_NUM_4, GPIO_NUM_5);
-  twai_timing_config_t tc = TWAI_TIMING_CONFIG_500KBITS();
-  twai_filter_config_t fc = TWAI_FILTER_CONFIG_ACCEPT_ALL();
-  twai_driver_install(&gc, &tc, &fc);
-  twai_start();
-  xTaskCreatePinnedToCore(canTask, "can", 4096, NULL, 5, NULL, 0);
-  WiFi.softAP("GrantaCC", "granta123");
-  server.on("/", HTTP_GET, handleRoot);
-  server.on("/cmd", HTTP_GET, handleCmd);
-  server.on("/dump", HTTP_GET, handleDump);
+  canInit();
+  netStart();
+  server.on("/", handleRoot);
+  server.on("/api", handleApi);
+  server.on("/dump", handleDump);
   server.begin();
+  Serial.println("[CC] 2.10 rev2 ready");
 }
 
 void loop() {
+  pumpCan();
+  tickSlot();
   server.handleClient();
-  uint32_t now = millis();
-  if (cfg.slotOn && now - lastSlotMs >= cfg.slotPeriod) {
-    lastSlotMs = now;
-    cruiseSendNow();
-  }
+  logFlush(false);
 }
