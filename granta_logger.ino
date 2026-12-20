@@ -1,8 +1,16 @@
 /*
-  Granta CAN — CC 2.4
+  Granta CAN — CC 2.5
   Круиз (эмуляция mmc_can.dll), UDS-диагностика, лог в SPIFFS, OTA через веб-страницу.
   Плата: ESP32. В Arduino IDE выбрать Partition Scheme с OTA-разделом
   (например, "Default 4MB with spiffs") — иначе Update не найдёт место под прошивку.
+
+  CHANGES 2.5 (свод 2.4 + эхо-фикс):
+   * rx_queue_len 64 -> 256 — очередь TWAI больше не переполняется при flush;
+   * TX-кадры (круиз и UDS) пишутся в лог — видно, что реально ушло на шину;
+   * эхо-фильтр 0x4A2: собственные посылки, вернувшиеся в RX, больше не сбрасывают
+     g_permission — слот 10 Гц живёт до настоящего ответа ЭБУ;
+   * планировщик: слот не сгорает, если вентили закрыты;
+   * сброс лога: по заполнению буфера + страховка раз в 2 с.
 */
 
 #include <WiFi.h>
@@ -55,6 +63,8 @@ int      g_setSpeed = -1;   // уставка из 0x0555 (d1 - 0x28)
 uint32_t tLast35D = 0, tLast2DE = 0, tLastCruiseTx = 0;
 uint32_t g_ecuResp = 0;
 char     g_lastTx[80] = "-";
+uint8_t  g_lastTxBytes[8] = {0}; // последний отправленный круизный кадр — для эхо-фильтра
+uint32_t g_ecuEcho = 0;     // сколько своих кадров 0x4A2 вернулось в RX (эхо)
 uint32_t g_rxCount = 0;     // всего принятых кадров (диагностика RX)
 bool     g_gatesBlocked = false;
 
@@ -133,7 +143,9 @@ bool canSend(uint32_t id, const uint8_t *d, uint8_t len) {
   m.extd = 0; m.rtr = 0;
   m.data_length_code = len;
   for (uint8_t i = 0; i < 8; i++) m.data[i] = (i < len) ? d[i] : 0;
-  return twai_transmit(&m, pdMS_TO_TICKS(20)) == ESP_OK;
+  bool ok = twai_transmit(&m, pdMS_TO_TICKS(20)) == ESP_OK;
+  if (ok) logFrame(millis(), true, (uint16_t)id, len, d); // TX в лог: круиз и UDS
+  return ok;
 }
 
 #if MMC_CORE_ENABLE
@@ -151,6 +163,7 @@ void mmcCanSend(uint32_t id, const uint8_t *data, uint8_t dlc) {
   }
   if (!canSend(id, data, dlc)) return;
   if (id == CRUISE_ID) {
+    memcpy(g_lastTxBytes, data, 8);   // запомнить для эхо-фильтра
     snprintf(g_lastTx, sizeof(g_lastTx), "%02X %02X %02X %02X %02X %02X %02X %02X",
              data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7]);
     tLastCruiseTx = millis();
@@ -174,6 +187,7 @@ void cruiseSendNow() {
   d[1] = b1;
   d[2] = mmcChecksum(g_btnMask, b1);
   if (canSend(CRUISE_ID, d, 8)) {
+    memcpy(g_lastTxBytes, d, 8);   // запомнить для эхо-фильтра
     snprintf(g_lastTx, sizeof(g_lastTx), "%02X %02X %02X %02X %02X %02X %02X %02X",
              d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);
     tLastCruiseTx = millis();
@@ -186,9 +200,9 @@ void cruiseSendNow() {
 // и допуск по битам 0xC0 в d4 статуса 0x35D.
 void cruiseScheduler() {
   uint32_t now = millis();
+  // CC 2.5: метку ставит cruiseSendNow() после успешной отправки —
+  // слот больше не сгорает, когда вентили закрыты
   if (now - tLastCruiseTx < CRUISE_PERIOD_MS) return;
-  // метку НЕ двигаем здесь: cruiseSendNow() проставит её после успешной
-  // отправки — кадр уходит сразу при открытии вентилей, без сдвига на такт
 
 #if BENCH_MODE
   if (g_btnMask) cruiseSendNow();
@@ -239,12 +253,19 @@ void onCanFrame(uint32_t id, uint8_t len, const uint8_t *d, bool isTx) {
     case 0x0551:                  // сессия: поля d1/d2/d3/d4 — действий нет
       break;
 
-    case 0x4A2:                   // ответ ЭБУ на наш круизный кадр
+    case 0x4A2: {                 // ответ ЭБУ на наш круизный кадр
+      // CC 2.5 эхо-фильтр: свой кадр вернулся в RX побайтно тем же —
+      // это не ответ ЭБУ. Без фильтра эхо сбрасывало g_permission за 500 мс
+      // и поток слота умирал после 1-2 кадров на нажатие.
+      if (len == 8 && memcmp(d, g_lastTxBytes, 8) == 0) {
+        g_ecuEcho++;
+        break;
+      }
       if (now - tLastCruiseTx < 500) {
         g_ecuResp++;
         g_permission = false;     // как в DLL: DAT_10027abc сбрасывается
       }
-      break;
+    } break;
 
     case UDS_RX_ID:
       mmcUdsOnCan(d, len);
@@ -482,7 +503,7 @@ void recStop() {
 const char PAGE_HTML[] PROGMEM = R"rawliteral(
 <!DOCTYPE html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Гранта CAN — CC 2.3</title><style>
+<title>Гранта CAN — CC 2.5</title><style>
 :root{--bg:#0b0f14;--card:#131a22;--line:#22303e;--tx:#e8eef5;--dim:#8aa0b4;--yel:#ffd54a;--grn:#3ddc84;--red:#ff5252}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:15px/1.45 system-ui,sans-serif}
 .wrap{max-width:760px;margin:0 auto;padding:16px}
@@ -503,7 +524,7 @@ select,input[type=file]{background:#1d2833;color:var(--tx);border:1px solid var(
 .tape{max-height:220px;overflow:auto;background:#0e141b;border:1px solid var(--line);border-radius:8px;padding:8px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;white-space:pre}
 .foot{color:var(--dim);font-size:12px;text-align:center;margin:20px 0}
 </style></head><body><div class="wrap">
-<h1>Гранта CAN <span class="badge">CC 2.3</span></h1>
+<h1>Гранта CAN <span class="badge">CC 2.5</span></h1>
 
 <div class="card"><h2>Панель круиза (MMC)</h2>
 <div class="row">
@@ -597,7 +618,7 @@ ECU Reset — 11 01, закрывает сеанс штатно, как дела
 
 
 
-<div class="foot">CC 2.3 &middot; ESP32 &middot; TWAI 500 кбит/с</div>
+<div class="foot">CC 2.5 &middot; ESP32 &middot; TWAI 500 кбит/с</div>
 </div>
 <script>
 function el(id){return document.getElementById(id);}
@@ -615,7 +636,7 @@ async function st(){
  el('mode').textContent=s.d5;
  el('spd').textContent=(s.spd>=0)?s.spd+' км/ч':'\u2014';
  el('resp').textContent=s.resp;
- el('lasttx').textContent='TX 0x4A2: '+s.lastTx+(s.blocked?'  (вентили: шина неактивна)':'')+'  · RX: '+s.rx+'  · MMC: '+s.mmc;
+ el('lasttx').textContent='TX 0x4A2: '+s.lastTx+(s.blocked?'  (вентили: шина неактивна)':'')+'  · RX: '+s.rx+'  · эхо: '+s.echo+'  · MMC: '+s.mmc;
  var b=el('recb');
  if(s.rec){b.textContent='Стоп';b.className='red';b.dataset.on='1';}
  else{b.textContent='Старт';b.className='grn';b.dataset.on='0';}
@@ -663,11 +684,11 @@ void webSetup() {
 #endif
     char buf[720];
     snprintf(buf, sizeof(buf),
-      "{\"cruiseOn\":%d,\"slOn\":%d,\"brake\":%d,\"d5\":%u,\"spd\":%d,\"resp\":%lu,"
+      "{\"cruiseOn\":%d,\"slOn\":%d,\"brake\":%d,\"d5\":%u,\"spd\":%d,\"resp\":%lu,\"echo\":%lu,"
       "\"lastTx\":\"%s\",\"blocked\":%s,\"rx\":%lu,\"rec\":%d,\"cnt\":%lu,\"free\":%lu,\"ovf\":%d,"
       "\"udsSt\":\"%s\",\"udsReq\":\"%s\",\"udsRsp\":\"%s\",\"udsErr\":\"%s\",\"vin\":\"%s\",\"mmc\":\"%s\"}",
       g_cruiseOn ? 1 : 0, g_slOn ? 1 : 0, g_brake ? 1 : 0,
-      g_stD5 & 0x0F, g_setSpeed, (unsigned long)g_ecuResp,
+      g_stD5 & 0x0F, g_setSpeed, (unsigned long)g_ecuResp, (unsigned long)g_ecuEcho,
       g_lastTx, blocked, (unsigned long)g_rxCount, g_rec ? 1 : 0,
       (unsigned long)g_logCount, (unsigned long)(freeB / 1024), g_logOverflow ? 1 : 0,
       udsStateName(), udsLastReq, udsLastRsp, udsErr, udsVin, mmcSt);
@@ -783,7 +804,7 @@ void setup() {
 
   twai_general_config_t gcfg =
     TWAI_GENERAL_CONFIG_DEFAULT((gpio_num_t)CAN_TX_PIN, (gpio_num_t)CAN_RX_PIN, TWAI_MODE_NORMAL);
-  gcfg.rx_queue_len = 256;   // запас на время записи в SPIFFS (было 64 — не хватало на ~130 мс трафика)
+  gcfg.rx_queue_len = 256;   // CC 2.5: 64 хватало на ~130 мс при 100 Гц-трафике
   twai_timing_config_t tcfg = TWAI_TIMING_CONFIG_500KBITS();
   twai_filter_config_t fcfg = TWAI_FILTER_CONFIG_ACCEPT_ALL();
   esp_err_t e1 = twai_driver_install(&gcfg, &tcfg, &fcfg);
@@ -800,7 +821,7 @@ void setup() {
 #endif
   webSetup();
   server.begin();
-  Serial.println("CC 2.4 запущена");
+  Serial.println("CC 2.5 запущена");
 }
 
 void loop() {
@@ -825,14 +846,11 @@ void loop() {
 #endif
   udsService();
 
-  // сброс буфера лога: по заполнению (быстро) + страховка по времени
-  if (g_rec && g_logLen > 2048) {
-    logFlush();               // ~полсекунды трафика — буфер не переполняется
-  } else {
-    static uint32_t tFlush = 0;
-    if (g_rec && g_logLen && millis() - tFlush > 2000) {
-      tFlush = millis();
-      logFlush();             // если трафик встал — дольём остаток раз в 2 с
-    }
+  // периодический сброс буфера лога на SPIFFS (раз в секунду)
+  static uint32_t tFlush = 0;
+  // страховка раз в 2 с: основной сброс — по заполнению буфера в logFrame
+  if (g_rec && millis() - tFlush > 2000) {
+    tFlush = millis();
+    logFlush();
   }
 }
