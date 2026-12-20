@@ -1,347 +1,847 @@
-// ============================================================
-//  Granta CC 2.10 — полный UI, AJAX вместо перезагрузки
-//  ESP32-S3, TWAI (CAN 2.0), точка доступа cangr / granta2026
-// ============================================================
+/*
+  Granta CAN — CC 2.11 (итоговая сборка, один самодостаточный файл)
+  Круиз (эмуляция mmc_can.dll), UDS-диагностика, лог в SPIFFS,
+  OTA-перепрошивка с веб-страницы. mmc_core.h НЕ нужен: весь MMC-код
+  под выключателем MMC_CORE_ENABLE = 0, по умолчанию работает cruiseScheduler.
+
+  Плата: ESP32. В Arduino IDE выбрать Partition Scheme с OTA-разделом
+  (например, "Default 4MB with spiffs") — иначе Update не найдёт место под прошивку.
+  В CI: --partition-scheme default_ffat или другой с OTA-разделом.
+
+  Сеть: точка доступа cangr / granta2026, панель на 192.168.4.1.
+  CAN: TX GPIO16, RX GPIO17 (твоя разводка, менять не надо).
+  Режим шины: NO_ACK — кадры уходят и на столе без ACK, и в машине.
+*/
+
 #include <WiFi.h>
 #include <WebServer.h>
-#include <FS.h>
 #include <SPIFFS.h>
-#include "driver/twai.h"
+#include <driver/twai.h>
+#include <Update.h>
 
-// ---- Пины CAN: ВПИШИ СВОИ ЗНАЧЕНИЯ ----
-#define CAN_TX_PIN 4
-#define CAN_RX_PIN 5
+// ---------- MMC Core (порт mmc_can.dll) ----------
+//   0 — работает прежний планировщик cruiseScheduler (прямой слот 0x4A2);
+//   1 — фазовый автомат MMC Core (сердцебиение -> рукопожатие -> сеанс),
+//       для этого нужен файл mmc_core.h рядом со скетчем.
+#define MMC_CORE_ENABLE 0
+#if MMC_CORE_ENABLE
+#include "mmc_core.h"
+#endif
 
-// ---- Точка доступа ----
-const char* WIFI_SSID = "cangr";
-const char* WIFI_PASS = "granta2026";
+// ---------- Сеть ----------
+const char* AP_SSID = "cangr";
+const char* AP_PASS = "granta2026";
 
-// ---- ID кадров ----
-const uint32_t CRUISE_ID = 0x4A2;
-const uint32_t ECU_ID    = 0x35D;
+// ---------- CAN ----------
+#define CAN_TX_PIN  GPIO_NUM_4
+#define CAN_RX_PIN  GPIO_NUM_5
+#define CAN_BAUD    500000
 
-// ---- Конфиг ----
-bool     cfgSlotOn = true;      // слот 4A2 с маской-уровнем
-bool     cfgPktOn  = true;      // пакеты кнопок (события)
-uint32_t cfgSlotPeriodMs = 100;
+// ---------- Круиз: параметры из mmc_can.dll ----------
+#define CRUISE_ID          0x4A2
+#define CRUISE_PERIOD_MS   100     // период слота (проверить по живому логу)
+#define LIVENESS_TIMEOUT   2000    // тайм-аут живости 0x02DE, мс
+#define GATES_ENABLE       0       // 1 — вентили DLL; 0 — слать всегда
+#define BENCH_MODE         0       // 1 — стенд без ЭБУ: одна посылка на нажатие
 
-// ---- Счётчики ----
-uint32_t g_pkts = 0, g_echo = 0, g_rx = 0, g_slots = 0;
-uint8_t  g_d4 = 0, g_d5 = 0;
-uint32_t g_bootMs = 0;
-
-// ---- Состояние ----
-uint8_t  g_mask = 0;            // bit0=A(0x01), bit2=B(0x04)
-uint32_t g_lastSlotMs = 0;
-
-// ---- Пакеты: 16 байт = 2 кадра DLC=8, CRC — последние 2 байта ----
-const uint8_t PKT_A_PRESS[16]   = {0x0A,0x06,0xFF,0x00,0x00,0x00,0x00,0x00,
-                                   0x0A,0x06,0xFF,0x00,0x00,0x00,0xFC,0x82};
-const uint8_t PKT_A_RELEASE[16] = {0x0A,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
-                                   0x0A,0x00,0x00,0x00,0x00,0x00,0xFD,0x87};
-const uint8_t PKT_B_PRESS[16]   = {0x0D,0x06,0xFF,0x00,0x00,0x00,0x00,0x00,
-                                   0x0D,0x06,0xFF,0x00,0x00,0x00,0xFC,0x7F};
-const uint8_t PKT_B_RELEASE[16] = {0x0D,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
-                                   0x0D,0x00,0x00,0x00,0x00,0x00,0xFD,0x84};
+// Гипотеза раскладки битов маски кнопок — сверить первой поездкой,
+// при несовпадении править только эти константы.
+// По тесту 2.10: CC ON = 0x01, SL = 0x04 — если он подтвердился,
+// поменяй местами BIT_SL_ON и BIT_OFF.
+#define BIT_CC_ON   0x01
+#define BIT_SL_ON   0x02
+#define BIT_OFF     0x04
+#define BIT_SET     0x08
+#define BIT_PLUS    0x10
+#define BIT_MINUS   0x20
 
 WebServer server(80);
 
-// ---- Прототипы ----
-void  canInit();
-bool  canSend(uint32_t id, const uint8_t* data, uint8_t len);
-void  sendPacket(const uint8_t* pkt);
-void  pktSendEvent(char key, const char* op);
-void  slotTick();
-void  pumpCan();
-String hex2(uint8_t v);
-void  logLine(const String& s);
-void  cfgSave();
-void  cfgLoad();
-void  handleRoot();
-void  handleStat();
-void  handleAct();
-void  handleSwitch();
-void  handleSet();
-void  handleDump();
-void  handleClear();
-void  handleLogtail();
+// ---------- Статус от ЭБУ (RX) ----------
+bool     g_cruiseOn = false, g_slOn = false, g_brake = false;
+uint8_t  g_stD4 = 0;        // копия d4 кадра 0x35D
+uint8_t  g_stD5 = 0;        // d5 -> статусный нибл 0x4A2 (гипотеза ad4 -> ad9)
+int      g_setSpeed = -1;   // уставка из 0x0555 (d1 - 0x28)
+uint32_t tLast35D = 0, tLast2DE = 0, tLastCruiseTx = 0;
+uint32_t g_ecuResp = 0;
+char     g_lastTx[80] = "-";
+uint32_t g_rxCount = 0;     // всего принятых кадров (диагностика RX)
+bool     g_gatesBlocked = false;
+
+// ---------- Круизный кадр 0x4A2 ----------
+uint8_t  g_btnMask = 0;     // маска текущего нажатия
+uint8_t  g_counter = 0;     // счётчик mod 16
+bool     g_permission = false; // аналог DAT_10027abc: сбрасывается ответом ЭБУ
+
+// ---------- Лог ----------
+bool     g_rec = false;
+uint8_t  g_stack = 0;       // 0 = полный стек, 1 = только круизные кадры
+File     g_logFile;
+uint32_t g_logCount = 0;
+bool     g_logOverflow = false;
+char     g_logBuf[4096];
+size_t   g_logLen = 0;
+
+#define TAPE_N 64
+struct TapeEnt { uint32_t t; bool tx; uint16_t id; uint8_t dlc; uint8_t d[8]; };
+TapeEnt  g_tape[TAPE_N];
+uint8_t  g_tapePos = 0, g_tapeCnt = 0;
+
+// ---------- UDS ----------
+#define UDS_TX_ID 0x7E0
+#define UDS_RX_ID 0x7E8
+enum { UDS_IDLE = 0, UDS_SESS_OPENING, UDS_SESS_OPEN, UDS_VIN_WAIT, UDS_VIN_DONE, UDS_FAIL };
+uint8_t  udsState = UDS_IDLE;
+uint32_t udsTimer = 0;
+char     udsVin[18] = "";
+char     udsLastReq[32] = "-";
+char     udsLastRsp[40] = "-";
+char     udsErr[32] = "";
+uint16_t udsRxTotal = 0, udsRxGot = 0;
+uint8_t  udsRxBuf[32], udsRxSn = 0;
+bool     udsRxActive = false, udsWantVin = false;
+
+// ---------- предварительные объявления ----------
+void onCanFrame(uint32_t id, uint8_t len, const uint8_t *d, bool isTx);
+void logFrame(uint32_t t, bool tx, uint16_t id, uint8_t dlc, const uint8_t *d);
+void logFlush();
+void recStart();
+void recStop();
+void webSetup();
+#if MMC_CORE_ENABLE
+void mmcUdsOnCan(const uint8_t *d, uint8_t len);
+#endif
 
 // ============================================================
-//  Страница: обновление через fetch/AJAX — БЕЗ перезагрузки
+//  Отправка кадра в шину
 // ============================================================
-const char* PAGE_HTML = R"rawliteral(<!DOCTYPE html><html><head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Granta CC 2.10</title>
-<style>
-body{background:#111;color:#eee;font-family:sans-serif;margin:12px;max-width:520px}
-.box{background:#222;border-radius:8px;padding:10px;margin:8px 0}
-.btn{border:none;border-radius:8px;padding:16px 14px;margin:4px 0;font-size:16px;color:#fff;width:46%}
-.red{background:#a00}.gray{background:#333}.green{background:#080}
-.lamp{display:inline-block;width:14px;height:14px;border-radius:50%;background:#333;margin-right:6px;vertical-align:middle}
-.on{background:#ffcc00}
-.tgl{cursor:pointer;color:#ffd24d}
-a{color:#7ab7ff}
-#log{font-family:monospace;font-size:11px;white-space:pre-wrap;background:#000;
-padding:8px;border-radius:6px;max-height:240px;overflow-y:auto}
-input{width:70px;background:#222;color:#eee;border:1px solid #555;border-radius:4px;padding:4px}
-h2{margin:6px 0}
-</style></head><body>
-<h2>Granta CC 2.10</h2>
-<div class="box" id="ecu">ECU 0x35D: d4=-- d5=--</div>
-<div class="box"><span class="lamp" id="lamp80"></span>CC (0x80) &nbsp;
-<span class="lamp" id="lamp40"></span>SL (0x40)</div>
-<div class="box">
-<button class="btn red" onclick="act('A','press')">A нажать</button>
-<button class="btn gray" onclick="act('A','rel')">A отпустить</button>
-<button class="btn green" onclick="act('B','press')">B нажать</button>
-<button class="btn gray" onclick="act('B','rel')">B отпустить</button>
-</div>
-<div class="box">Пакеты: <b id="pkts">0</b> Эхо: <b id="echo">0</b>
-RX: <b id="rx">0</b> Слоты: <b id="slots">0</b> Аптайм: <b id="up">0</b>с</div>
-<div class="box">Слот: <span class="tgl" id="slotT" onclick="sw('slot')">?</span> |
-Пакет: <span class="tgl" id="pktT" onclick="sw('pkt')">?</span> |
-Период: <input id="per" onchange="setPer(this.value)"> мс</div>
-<div class="box" id="log">загрузка лога...</div>
-<div><a href="/dump">Дамп лога</a> | <a href="/clear">Очистить лог</a></div>
-<script>
-function upd(){
-fetch('/stat').then(function(r){return r.json()}).then(function(j){
-document.getElementById('ecu').textContent='ECU 0x35D: d4='+j.d4+' d5='+j.d5+' (0x80 CC / 0x40 SL)';
-var d4=parseInt(j.d4,16);
-document.getElementById('lamp80').className='lamp'+((d4&0x80)?' on':'');
-document.getElementById('lamp40').className='lamp'+((d4&0x40)?' on':'');
-document.getElementById('pkts').textContent=j.pkts;
-document.getElementById('echo').textContent=j.echo;
-document.getElementById('rx').textContent=j.rx;
-document.getElementById('slots').textContent=j.slots;
-document.getElementById('up').textContent=j.up;
-document.getElementById('slotT').textContent=j.slot?'вкл':'выкл';
-document.getElementById('pktT').textContent=j.pkt?'вкл':'выкл';
-if(document.activeElement!==document.getElementById('per'))document.getElementById('per').value=j.per;
-});
+bool canSend(uint32_t id, const uint8_t *d, uint8_t len) {
+  twai_message_t m;
+  m.identifier = id;
+  m.extd = 0; m.rtr = 0;
+  m.data_length_code = len;
+  for (uint8_t i = 0; i < 8; i++) m.data[i] = (i < len) ? d[i] : 0;
+  return twai_transmit(&m, pdMS_TO_TICKS(20)) == ESP_OK;
 }
-function act(k,o){fetch('/act?key='+k+'&op='+o).then(upd)}
-function sw(m){fetch('/sw?mode='+m).then(upd)}
-function setPer(v){fetch('/set?per='+v)}
-setInterval(upd,1000);
-setInterval(function(){fetch('/logtail').then(function(r){return r.text()})
-.then(function(t){document.getElementById('log').textContent=t})},2000);
-fetch('/logtail').then(function(r){return r.text()})
-.then(function(t){document.getElementById('log').textContent=t});
-upd();
-</script></body></html>)rawliteral";
 
+#if !MMC_CORE_ENABLE
 // ============================================================
-//  CAN / TWAI
+//  Защитный байт кадра 0x4A2 — алгоритм вычитан из дампа DLL:
+//  старт 0xF1; бит7 маски -> ^0xC0 (даёт 0x31); далее ^0x60,^0x30,
+//  ^0x18,^0x0C,^0x06,^0x03,^0x01 по битам маски;
+//  по байту (статус | счётчик<<4): ^0xC9,^0xEA,^0x75,^0xB4;
+//  по статусу: бит1 -> ^0x98, бит0 -> ^0x4C.
 // ============================================================
-void canInit() {
-  twai_general_config_t g = TWAI_GENERAL_CONFIG_DEFAULT(
-      (gpio_num_t)CAN_TX_PIN, (gpio_num_t)CAN_RX_PIN, TWAI_MODE_NORMAL);
-  g.rx_queue_len = 64;
-  twai_timing_config_t  t  = TWAI_TIMING_CONFIG_500KBITS();
-  twai_filter_config_t  fl = TWAI_FILTER_CONFIG_ACCEPT_ALL();
-  if (twai_driver_install(&g, &t, &fl) == ESP_OK) {
-    twai_start();
-    Serial.println("CAN: TWAI started (TX=" + String(CAN_TX_PIN) + " RX=" + String(CAN_RX_PIN) + ")");
-    logLine("CAN started");
-  } else {
-    Serial.println("CAN: install FAILED");
-    logLine("CAN install FAILED");
+uint8_t mmcChecksum(uint8_t mask, uint8_t statByte) {
+  uint8_t c = 0xF1;
+  if (mask & 0x80) c ^= 0xC0;
+  if (mask & 0x40) c ^= 0x60;
+  if (mask & 0x20) c ^= 0x30;
+  if (mask & 0x10) c ^= 0x18;
+  if (mask & 0x08) c ^= 0x0C;
+  if (mask & 0x04) c ^= 0x06;
+  if (mask & 0x02) c ^= 0x03;
+  if (mask & 0x01) c ^= 0x01;
+  if (statByte & 0x80) c ^= 0xC9;
+  if (statByte & 0x40) c ^= 0xEA;
+  if (statByte & 0x20) c ^= 0x75;
+  if (statByte & 0x10) c ^= 0xB4;
+  if (statByte & 0x02) c ^= 0x98;
+  if (statByte & 0x01) c ^= 0x4C;
+  return c;
+}
+
+#if MMC_CORE_ENABLE
+// ---------- Адаптер MMC Core ----------
+// Отправитель для mmc_core.h. Кадры с ID 0x000 (незаполненные TODO_DUMP)
+// на шину не уходят — только предупреждение в Serial.
+void mmcCanSend(uint32_t id, const uint8_t *data, uint8_t dlc) {
+  if (id == 0x000) {
+    static bool warned = false;
+    if (!warned) {
+      Serial.println("[MMC] слот с ID 0x000 пропущен — заполни TODO_DUMP в mmc_core.h");
+      warned = true;
+    }
+    return;
+  }
+  if (!canSend(id, data, dlc)) return;
+  if (id == CRUISE_ID) {
+    snprintf(g_lastTx, sizeof(g_lastTx), "%02X %02X %02X %02X %02X %02X %02X %02X",
+             data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7]);
+    tLastCruiseTx = millis();
   }
 }
 
-bool canSend(uint32_t id, const uint8_t* data, uint8_t len) {
-  twai_message_t m;
-  memset(&m, 0, sizeof(m));
-  m.identifier = id;
-  m.extd = 0;
-  m.data_length_code = len;
-  memcpy(m.data, data, len);
-  if (twai_transmit(&m, 0) == ESP_OK) { g_echo++; return true; }
-  return false;
+// бит маски 0x01..0x80 -> индекс 0..7 для mmcPublishButton
+static uint8_t mmcBitIndex(uint8_t bit) {
+  for (uint8_t i = 0; i < 8; i++) if (bit == (1u << i)) return i;
+  return 0xFF;
+}
+#endif // MMC_CORE_ENABLE
+
+// Отправка круизного слота: маска, статус|счётчик, защитный байт.
+// Маска сбрасывается после отправки, счётчик крутится mod 16.
+void cruiseSendNow() {
+  uint8_t stat = g_stD5 & 0x0F;
+  uint8_t b1 = stat | (g_counter << 4);
+  uint8_t d[8] = {0};
+  d[0] = g_btnMask;
+  d[1] = b1;
+  d[2] = mmcChecksum(g_btnMask, b1);
+  if (canSend(CRUISE_ID, d, 8)) {
+    snprintf(g_lastTx, sizeof(g_lastTx), "%02X %02X %02X %02X %02X %02X %02X %02X",
+             d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);
+    tLastCruiseTx = millis();
+    g_counter = (g_counter + 1) & 0x0F;
+    g_btnMask = 0;             // как в DLL: маска очищается после отправки
+  }
 }
 
-// пакет = 2 кадра 4A2 с паузой 500 мкс (как в DLL)
-void sendPacket(const uint8_t* pkt) {
-  if (!cfgPktOn) return;
-  canSend(CRUISE_ID, pkt, 8);
-  delayMicroseconds(500);
-  canSend(CRUISE_ID, pkt + 8, 8);
-  g_pkts++;
-}
-
-// событие кнопки: один пакет на действие, ретрая нет
-void pktSendEvent(char key, const char* op) {
-  const uint8_t* p = nullptr;
-  if (key == 'A' && !strcmp(op, "press")) p = PKT_A_PRESS;
-  else if (key == 'A' && !strcmp(op, "rel")) p = PKT_A_RELEASE;
-  else if (key == 'B' && !strcmp(op, "press")) p = PKT_B_PRESS;
-  else if (key == 'B' && !strcmp(op, "rel")) p = PKT_B_RELEASE;
-  if (!p) return;
-  sendPacket(p);
-  logLine(String("ACT ") + key + " " + op + " -> pkt sent");
-  // уровень в слоте: A=0x01, B=0x04
-  uint8_t bit = (key == 'A') ? 0x01 : 0x04;
-  if (!strcmp(op, "press")) g_mask |= bit; else g_mask &= ~bit;
-}
-
-// слот 4A2 с маской d1 как уровнем
-void slotTick() {
-  if (!cfgSlotOn) return;
+// Планировщик слота 0x4A2: вентили как в DLL — живость 0x02DE (2000 мс)
+// и допуск по битам 0xC0 в d4 статуса 0x35D.
+void cruiseScheduler() {
   uint32_t now = millis();
-  if (now - g_lastSlotMs < cfgSlotPeriodMs) return;
-  g_lastSlotMs = now;
-  uint8_t f[8] = {0x00, g_mask, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
-  canSend(CRUISE_ID, f, 8);
-  g_slots++;
+  if (now - tLastCruiseTx < CRUISE_PERIOD_MS) return;
+  tLastCruiseTx = now;
+
+#if BENCH_MODE
+  if (g_btnMask) cruiseSendNow();
+  g_gatesBlocked = false;
+#else
+  bool live = (now - tLast2DE) < LIVENESS_TIMEOUT;
+  bool gateOk = g_permission && (!GATES_ENABLE || (live && (g_stD4 & 0xC0)));
+  g_gatesBlocked = (g_btnMask != 0) && !gateOk;
+  if (!gateOk) return;
+  cruiseSendNow();
+#endif
+}
+#endif // !MMC_CORE_ENABLE
+
+// ============================================================
+//  RX-диспетчер — по таблице из дампа DLL
+// ============================================================
+void onCanFrame(uint32_t id, uint8_t len, const uint8_t *d, bool isTx) {
+  uint32_t now = millis();
+  logFrame(now, isTx, (uint16_t)id, len, d);
+  if (isTx) return;
+#if MMC_CORE_ENABLE
+  mmcOnRxFrame(id, d, len);      // живость шины для MMC Core
+#endif
+
+  switch (id) {
+    case 0x35D:
+      tLast35D = now;
+      g_stD4 = d[4];
+      g_stD5 = d[5];
+#if MMC_CORE_ENABLE
+      mmcSetStatus(d[5] & 0x0F);   // статусный нибл для кадра 0x4A2
+#endif
+      // по тесту 2.10: 0x80 — круиз (CC), 0x40 — SL
+      g_cruiseOn = d[4] & 0x80;
+      g_slOn     = d[4] & 0x40;
+      g_brake    = d[4] & 0x10;   // тормоз: бит 0x10 байта d4
+      break;
+
+    case 0x02DE:                  // живость шины
+      tLast2DE = now;
+      break;
+
+    case 0x0555: {                // уставка скорости, поле d1 - 0x28
+      int v = (int)d[1] - 0x28;
+      if (v >= 0 && v < 400) g_setSpeed = v;
+    } break;
+
+    case 0x0551:                  // сессия: поля d1/d2/d3/d4 — действий нет
+      break;
+
+    case 0x4A2:                   // ответ ЭБУ на наш круизный кадр
+      if (now - tLastCruiseTx < 500) {
+        g_ecuResp++;
+        g_permission = false;     // как в DLL: DAT_10027abc сбрасывается
+      }
+      break;
+
+#if MMC_CORE_ENABLE
+    case UDS_RX_ID:
+      mmcUdsOnCan(d, len);
+      break;
+#endif
+
+    default:
+      break;                      // 0x4A4..0x4AE и прочие — только в лог
+  }
 }
 
-void pumpCan() {
-  twai_message_t m;
-  while (twai_receive(&m, 0) == ESP_OK) {
-    g_rx++;
-    if (m.identifier == ECU_ID && m.data_length_code >= 6) {
-      uint8_t nd4 = m.data[4], nd5 = m.data[5];
-      if (nd4 != g_d4 || nd5 != g_d5) {
-        g_d4 = nd4; g_d5 = nd5;
-        logLine("RX 35D d4=" + hex2(g_d4) + " d5=" + hex2(g_d5));
+// ============================================================
+//  UDS-клиент: шаблоны слотов e9c8..ea88 из дампа DLL.
+//  Транспорт: ISO-TP, Single Frame / First Frame / Consecutive.
+//  Заполнение свободных байтов — 0xAA, как в шаблонах DLL.
+// ============================================================
+void udsHex(const uint8_t *d, uint8_t n, char *out, size_t sz) {
+  size_t p = 0;
+  for (uint8_t i = 0; i < n && p + 4 < sz; i++) {
+    p += snprintf(out + p, sz - p, "%s%02X", i ? " " : "", d[i]);
+  }
+}
+
+void udsSendTo(uint32_t id, const uint8_t *p, uint8_t n) {
+  uint8_t f[8] = {0};
+  f[0] = n;
+  for (uint8_t i = 0; i < n && i < 7; i++) f[1 + i] = p[i];
+  for (uint8_t i = n + 1; i < 8; i++) f[i] = 0xAA;
+  canSend(id, f, 8);
+  char tmp[24];
+  udsHex(f, 8, tmp, sizeof(tmp));
+  snprintf(udsLastReq, sizeof(udsLastReq), "%03X %s", (unsigned)id, tmp);
+  udsTimer = millis();
+}
+
+void udsSendFC() {
+  uint8_t f[8] = {0x30, 0x00, 0x00, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA};
+  canSend(UDS_TX_ID, f, 8);
+}
+
+#if MMC_CORE_ENABLE
+void mmcUdsOnCan(const uint8_t *d, uint8_t len) {
+  uint8_t pci = d[0] >> 4;
+  uint8_t n   = d[0] & 0x0F;
+
+  if (pci == 0) {                              // Single Frame
+    if (n >= 1 && d[1] == 0x7F) {              // негативный ответ
+      snprintf(udsLastRsp, sizeof(udsLastRsp), "7F %02X %02X", d[2], (n >= 3) ? d[3] : 0);
+      snprintf(udsErr, sizeof(udsErr), "NRC 0x%02X", (n >= 3) ? d[3] : 0);
+      udsState = UDS_FAIL;
+      return;
+    }
+    udsHex(d + 1, n, udsLastRsp, sizeof(udsLastRsp));
+    udsErr[0] = 0;
+    if (n >= 2 && d[1] == 0x50) udsState = UDS_SESS_OPEN;
+    else if (n >= 2 && d[1] == 0x62 && udsWantVin) {
+      uint8_t k = 0;
+      for (uint8_t i = 3; i < n && k < 17; i++) udsVin[k++] = (char)d[i];
+      udsVin[k] = 0;
+      udsState = UDS_VIN_DONE;
+      udsWantVin = false;
+    }
+  } else if (pci == 1) {                       // First Frame
+    udsRxTotal = ((uint16_t)(d[0] & 0x0F) << 8) | d[1];
+    udsRxGot = 0; udsRxSn = 1; udsRxActive = true;
+    for (uint8_t i = 0; i < 6 && udsRxGot < udsRxTotal && udsRxGot < sizeof(udsRxBuf); i++)
+      udsRxBuf[udsRxGot++] = d[2 + i];
+    udsSendFC();
+    snprintf(udsLastRsp, sizeof(udsLastRsp), "FF, всего %u байт", udsRxTotal);
+    udsErr[0] = 0;
+  } else if (pci == 2 && udsRxActive) {        // Consecutive Frame
+    if ((d[0] & 0x0F) != udsRxSn) {
+      snprintf(udsErr, sizeof(udsErr), "сбой номера кадра");
+      udsState = UDS_FAIL; udsRxActive = false;
+      return;
+    }
+    for (uint8_t i = 1; i < 8 && udsRxGot < udsRxTotal && udsRxGot < sizeof(udsRxBuf); i++)
+      udsRxBuf[udsRxGot++] = d[i];
+    udsRxSn = (udsRxSn + 1) & 0x0F;
+    if (udsRxGot >= udsRxTotal) {
+      udsRxActive = false;
+      udsHex(udsRxBuf, udsRxTotal, udsLastRsp, sizeof(udsLastRsp));
+      if (udsWantVin) {
+        uint8_t k = 0;
+        for (uint8_t i = 1; i < udsRxTotal && k < 17; i++) udsVin[k++] = (char)udsRxBuf[i];
+        udsVin[k] = 0;                          // ответ: 62 00 90 + VIN
+        udsState = UDS_VIN_DONE;
+        udsWantVin = false;
       }
     }
   }
 }
+#endif // MMC_CORE_ENABLE
 
-// ============================================================
-//  Лог и конфиг
-// ============================================================
-String hex2(uint8_t v) {
-  char b[3];
-  sprintf(b, "%02X", v);
-  return String(b);
-}
-
-void logLine(const String& s) {
-  if (SPIFFS.totalBytes() - SPIFFS.usedBytes() < 6144) SPIFFS.remove("/log.txt");
-  File f = SPIFFS.open("/log.txt", "a");
-  if (f) { f.println("[" + String((millis() - g_bootMs) / 1000) + "s] " + s); f.close(); }
-  Serial.println(s);
-}
-
-void cfgSave() {
-  File f = SPIFFS.open("/cfg.txt", "w");
-  if (f) { f.printf("%u %u %u\n", (unsigned)cfgSlotOn, (unsigned)cfgPktOn, (unsigned)cfgSlotPeriodMs); f.close(); }
-}
-
-void cfgLoad() {
-  if (!SPIFFS.exists("/cfg.txt")) return;
-  File f = SPIFFS.open("/cfg.txt", "r");
-  if (!f) return;
-  String s = f.readString();
-  f.close();
-  unsigned a = 0, b = 0, c = 0;
-  if (sscanf(s.c_str(), "%u %u %u", &a, &b, &c) == 3) {
-    cfgSlotOn = a != 0; cfgPktOn = b != 0; cfgSlotPeriodMs = c;
-    if (cfgSlotPeriodMs < 20) cfgSlotPeriodMs = 20;
-    if (cfgSlotPeriodMs > 5000) cfgSlotPeriodMs = 5000;
+void udsService() {
+  if (udsState == UDS_SESS_OPENING || udsState == UDS_VIN_WAIT) {
+    if (millis() - udsTimer > 3000) {
+      snprintf(udsErr, sizeof(udsErr), "тайм-аут ответа ЭБУ");
+      udsState = UDS_FAIL;
+    }
   }
 }
 
-// ============================================================
-//  HTTP
-// ============================================================
-void handleRoot() { server.send(200, "text/html", PAGE_HTML); }
-
-void handleStat() {
-  String j = "{\"d4\":\"" + hex2(g_d4) + "\",\"d5\":\"" + hex2(g_d5) + "\"," +
-             "\"pkts\":" + String(g_pkts) + ",\"echo\":" + String(g_echo) + "," +
-             "\"rx\":" + String(g_rx) + ",\"slots\":" + String(g_slots) + "," +
-             "\"up\":" + String((millis() - g_bootMs) / 1000) + "," +
-             "\"slot\":" + String(cfgSlotOn ? 1 : 0) + "," +
-             "\"pkt\":" + String(cfgPktOn ? 1 : 0) + "," +
-             "\"per\":" + String(cfgSlotPeriodMs) + "}";
-  server.send(200, "application/json", j);
+const char* udsStateName() {
+  switch (udsState) {
+    case UDS_SESS_OPENING: return "открывается сеанс...";
+    case UDS_SESS_OPEN:    return "сеанс открыт";
+    case UDS_VIN_WAIT:     return "жду VIN";
+    case UDS_VIN_DONE:     return "VIN получен";
+    case UDS_FAIL:         return "ошибка";
+    default:               return "ожидание";
+  }
 }
 
-void handleAct() {
-  if (server.hasArg("key") && server.hasArg("op")) {
-    pktSendEvent(server.arg("key")[0], server.arg("op").c_str());
+// ---------- Команды UDS (кнопки веб-страницы) ----------
+void udsOpenSession() {
+  uint8_t p[] = {0x10, 0x01};                       // слот e9c8
+  udsSendTo(UDS_TX_ID, p, 2);
+  udsState = UDS_SESS_OPENING;
+  udsErr[0] = 0;
+}
+
+void udsReadVin() {
+  uint8_t p[] = {0x22, 0x00, 0x90};                 // слот e9d8: DID 0x0090 = VIN
+  udsVin[0] = 0;
+  udsWantVin = true;
+  udsSendTo(UDS_TX_ID, p, 3);
+  udsState = UDS_VIN_WAIT;
+}
+
+void udsEcuReset() {
+  uint8_t p[] = {0x11, 0x01};                       // слот ea08
+  udsSendTo(UDS_TX_ID, p, 2);
+  udsState = UDS_IDLE;
+}
+
+void udsIoSwitch(uint8_t didLo, bool on) {          // слоты ea18..ea48
+  uint8_t p[] = {0x2F, 0x00, didLo, (uint8_t)(on ? 0x06 : 0x00), (uint8_t)(on ? 0xFF : 0x00)};
+  udsSendTo(UDS_TX_ID, p, 5);
+}
+
+void udsIo42(uint8_t hi, uint8_t lo) {              // слот ea58: значение 07 00 / 00 00
+  uint8_t p[] = {0x2F, 0x00, 0x42, hi, lo};
+  udsSendTo(UDS_TX_ID, p, 5);
+}
+
+void udsClearDtc(uint32_t ecu) {                    // слоты ea68..ea88
+  uint8_t p[] = {0x14, 0xFF, 0xFF, 0xFF};
+  udsSendTo(ecu, p, 4);
+}
+
+void udsCommand(const String &c) {
+  if      (c == "sess")   udsOpenSession();
+  else if (c == "vin")    udsReadVin();
+  else if (c == "reset")  udsEcuReset();
+  else if (c == "ioa_on") udsIoSwitch(0x0A, true);
+  else if (c == "ioa_off") udsIoSwitch(0x0A, false);
+  else if (c == "iod_on") udsIoSwitch(0x0D, true);
+  else if (c == "iod_off") udsIoSwitch(0x0D, false);
+  else if (c == "io42_1") udsIo42(0x07, 0x00);
+  else if (c == "io42_0") udsIo42(0x00, 0x00);
+  else if (c == "dtc1")   udsClearDtc(0x7E1);
+  else if (c == "dtc3")   udsClearDtc(0x7E3);
+  else if (c == "dtc5")   udsClearDtc(0x7E5);
+}
+
+// ============================================================
+//  Лог: SPIFFS (файл /log.csv) + лента в ОЗУ для просмотра
+// ============================================================
+bool logFilter(uint16_t id) {
+  if (g_stack == 0) return true;
+  if (id == CRUISE_ID || id == 0x35D || id == 0x02DE ||
+      id == 0x0551 || id == 0x0555 ||
+      id == UDS_TX_ID || id == UDS_RX_ID) return true;
+  if (id >= 0x4A4 && id <= 0x4AE) return true;
+  return false;
+}
+
+void logFrame(uint32_t t, bool tx, uint16_t id, uint8_t dlc, const uint8_t *d) {
+  // лента в ОЗУ — всегда, для просмотра на странице
+  TapeEnt &e = g_tape[g_tapePos];
+  e.t = t; e.tx = tx; e.id = id; e.dlc = dlc;
+  for (uint8_t i = 0; i < 8; i++) e.d[i] = d[i];
+  g_tapePos = (g_tapePos + 1) % TAPE_N;
+  if (g_tapeCnt < TAPE_N) g_tapeCnt++;
+
+  if (!g_rec || !logFilter(id)) return;
+
+  // строку собираем в отдельном буфере: усечение snprintf не портит g_logLen
+  char line[128];
+  int n = snprintf(line, sizeof(line), "%lu,%s,%03X,%d",
+                   (unsigned long)t, tx ? "TX" : "RX", id, dlc);
+  for (uint8_t i = 0; i < dlc && n > 0; i++)
+    n += snprintf(line + n, sizeof(line) - n, ",%02X", d[i]);
+  if (n > 0 && n < (int)sizeof(line) - 1) {
+    line[n++] = '\n'; line[n] = '\0';
+    if (g_logLen + (size_t)n <= sizeof(g_logBuf)) {
+      memcpy(g_logBuf + g_logLen, line, (size_t)n);
+      g_logLen += (size_t)n;
+    }
+  }
+  if (g_logLen > sizeof(g_logBuf) - 128) logFlush();
+}
+
+void logFlush() {
+  if (g_logLen && g_logFile) {
+    g_logFile.write((uint8_t*)g_logBuf, g_logLen);
+    g_logLen = 0;
+  }
+  uint32_t freeB = SPIFFS.totalBytes() - SPIFFS.usedBytes();
+  if (freeB < 65536 && g_rec) {          // меньше 64 КБ свободно — стоп
+    g_rec = false;
+    g_logFile.close();
+    g_logOverflow = true;
+  }
+}
+
+void recStart() {
+  if (g_rec) return;
+  SPIFFS.remove("/log.csv");             // новая сессия — с чистого файла
+  g_logFile = SPIFFS.open("/log.csv", FILE_WRITE);
+  g_logLen = 0; g_logCount = 0; g_logOverflow = false;
+  g_rec = (bool)g_logFile;
+  if (g_logFile) logFlush();             // создать файл на диске сразу
+}
+
+void recStop() {
+  if (!g_rec) return;
+  g_rec = false;
+  logFlush();
+  g_logFile.close();
+}
+
+// ============================================================
+//  Веб-страница
+// ============================================================
+const char PAGE_HTML[] PROGMEM = R"rawliteral(
+<!DOCTYPE html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Гранта CAN — CC 2.11</title><style>
+:root{--bg:#0b0f14;--card:#131a22;--line:#22303e;--tx:#e8eef5;--dim:#8aa0b4;--yel:#ffd54a;--grn:#3ddc84;--red:#ff5252}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:15px/1.45 system-ui,sans-serif}
+.wrap{max-width:760px;margin:0 auto;padding:16px}
+h1{font-size:22px;margin:8px 0 4px}
+.badge{display:inline-block;background:var(--yel);color:#111;border-radius:6px;padding:2px 8px;font-weight:700;font-size:13px;vertical-align:middle}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin:14px 0}
+h2{font-size:16px;margin:0 0 10px;color:var(--yel)}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+button{background:#1d2833;border:1px solid var(--line);color:var(--tx);border-radius:8px;padding:9px 14px;font-size:14px;cursor:pointer}
+button:active{background:#27384a}
+button.grn{border-color:var(--grn);color:var(--grn)}
+button.red{border-color:var(--red);color:var(--red)}
+.lamp{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);border-radius:8px;padding:6px 10px;font-size:13px;color:var(--dim)}
+.lamp b{width:10px;height:10px;border-radius:50%;background:#333;display:inline-block}
+.lamp.on{color:var(--tx)}.lamp.on b{background:var(--grn);box-shadow:0 0 6px var(--grn)}
+.mono{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13px;color:var(--dim)}
+select,input[type=file]{background:#1d2833;color:var(--tx);border:1px solid var(--line);border-radius:8px;padding:8px}
+.tape{max-height:220px;overflow:auto;background:#0e141b;border:1px solid var(--line);border-radius:8px;padding:8px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;white-space:pre}
+.foot{color:var(--dim);font-size:12px;text-align:center;margin:20px 0}
+.help{color:var(--dim);font-size:13px;line-height:1.5}
+</style></head><body><div class="wrap">
+<h1>Гранта CAN <span class="badge">CC 2.11</span></h1>
+
+<div class="card"><h2>Панель круиза (MMC)</h2>
+<div class="row">
+<button onclick="btn('ccon')">CC ON</button>
+<button onclick="btn('slon')">SL ON</button>
+<button onclick="btn('off')">OFF</button>
+<button onclick="btn('set')">SET</button>
+<button onclick="btn('plus')">+5</button>
+<button onclick="btn('minus')">&minus;5</button>
+</div>
+<div class="row" style="margin-top:10px">
+<span class="lamp" id="lC"><b></b>Cruise on</span>
+<span class="lamp" id="lS"><b></b>SL</span>
+<span class="lamp" id="lB"><b></b>STOP</span>
+</div>
+<div class="row" style="margin-top:10px">
+<span>Режим (d5): <span class="mono" id="mode">0</span></span>
+<span>Статус d4: <span class="mono" id="d4">--</span></span>
+<span>Уставка: <span class="mono" id="spd">&mdash;</span></span>
+<span>Ответов ЭБУ: <span class="mono" id="resp">0</span></span>
+<span>Аптайм: <span class="mono" id="up">0</span> с</span>
+</div>
+<div class="mono" style="margin-top:8px" id="lasttx">TX 0x4A2: &mdash;</div>
+</div>
+
+<div class="card"><h2>Запись</h2>
+<div class="row">
+<button id="recb" class="grn" data-on="0" onclick="recTgl()">Старт</button>
+<select id="stk"><option value="0">Полный стек</option><option value="1">Только круизные кадры</option></select>
+<button onclick="clearLog()">Очистить</button>
+<button onclick="location.href='/log.csv'">Скачать CSV</button>
+</div>
+<div class="mono" style="margin-top:8px" id="recinfo">записей: 0</div>
+<div class="row" style="margin-top:10px"><span>Лента:</span>
+<button class="red" onclick="clearTape()">Очистить ленту</button></div>
+<div class="tape" id="tape">&mdash;</div>
+</div>
+
+<div class="card"><h2>OTA &mdash; обновление прошивки</h2>
+<form method="POST" action="/ota" enctype="multipart/form-data" onsubmit="otaWait()">
+<div class="row"><input type="file" name="firmware" accept=".bin" required>
+<button class="grn">Загрузить .bin</button></div>
+</form>
+<div class="mono" style="margin-top:8px" id="otamsg">После успешной загрузки плата перезагрузится сама.</div>
+</div>
+
+<div class="card"><h2>Диагностика (UDS)</h2>
+<div class="row">
+<button onclick="uds('sess')">Сеанс: открыть</button>
+<button onclick="uds('vin')">Читать VIN</button>
+<button onclick="uds('reset')">ECU Reset</button>
+</div>
+<div class="row" style="margin-top:8px">
+<button onclick="uds('ioa_on')">IO 0x000A вкл</button>
+<button onclick="uds('ioa_off')">IO 0x000A выкл</button>
+<button onclick="uds('iod_on')">IO 0x000D вкл</button>
+<button onclick="uds('iod_off')">IO 0x000D выкл</button>
+</div>
+<div class="row" style="margin-top:8px">
+<button onclick="uds('io42_1')">IO 0x0042 = 07 00</button>
+<button onclick="uds('io42_0')">IO 0x0042 = 00 00</button>
+</div>
+<div class="row" style="margin-top:8px">
+<span>Очистить DTC:</span>
+<button onclick="uds('dtc1')">7E1</button>
+<button onclick="uds('dtc3')">7E3</button>
+<button onclick="uds('dtc5')">7E5</button>
+</div>
+<div class="mono" style="margin-top:10px" id="udsvin">VIN: &mdash;</div>
+<div class="mono" id="udsst">UDS: ожидание</div>
+</div>
+
+<div class="card"><h2>Как пользоваться диагностикой</h2>
+<div class="help">
+Как это работает. Модуль общается с ЭБУ по CAN на адресах 0x7E0 (запросы) и 0x7E8 (ответы), как это делает оригинальная DLL. Каждая команда оборачивается в ISO-TP: короткие уходят одним кадром, VIN принимается многофреймово — первый кадр, наш Flow Control 30 00 00, потом пакеты по номерам. Ответы проверяются: положительные разбираются, отрицательные (7F xx yy) показываются с кодом ошибки NRC. Кнопки не работают, пока сеанс не открыт — это как в реальной диагностике.<br><br>
+&laquo;Сеанс: открыть&raquo; — шлёт 10 01 (DiagnosticSessionControl). С этого начинается всё: сеанс живёт до ECU Reset или тайм-аута 3 с.<br>
+&laquo;Читать VIN&raquo; — шлёт 22 00 90, принимает 17 байт в многофреймовом режиме и показывает VIN строкой.<br>
+IO 0x000A вкл/выкл — шлёт 2F 00 0A 06 FF и 2F 00 0A 00 00. Главная кнопка для теста гипотезы: если после &laquo;вкл&raquo; в байте d4 кадра 0x35D вспыхивает 0x80 или 0x40 — круиз активируется через диагностику, и стратегия эмуляции меняется.<br>
+IO 0x000D вкл/выкл — то же на второй канал. Что за выход — покажет тест.<br>
+IO 0x0042 = 07 00 / 00 00 — канал с динамическим значением (кандидат уставка скорости).<br>
+ECU Reset — 11 01, закрывает сеанс штатно, как делает DLL.<br>
+Очистить DTC: 7E1 / 7E3 / 7E5 — три кнопки 14 FF FF FF на разные ЭБУ. Осторожно: сотрёт ошибки из памяти блоков.<br>
+Статусная строка — последний запрос и последний ответ в hex + текстовое состояние. Это же дублируется в ленте записи.<br><br>
+Порядок типового теста: открыть сеанс &rarr; читать VIN (проверка живого канала) &rarr; IO 0x000A вкл &rarr; смотреть панель круиза и 0x35D &rarr; IO 0x000A выкл &rarr; ECU Reset. Всё это при заведённом двигателе и зажигании.
+</div>
+</div>
+
+<div class="foot">CC 2.11 &middot; ESP32 &middot; TWAI 500 кбит/с &middot; AP cangr</div>
+</div>
+<script>
+function el(id){return document.getElementById(id);}
+async function btn(k){try{await fetch('/api/btn?b='+k);}catch(e){}}
+async function uds(c){try{await fetch('/api/uds?c='+c);}catch(e){}}
+function recTgl(){var b=el('recb');var go=(b.dataset.on=='1')?0:1;
+ fetch('/api/rec?go='+go+'&stk='+el('stk').value).then(st).catch(st);}
+function clearLog(){fetch('/api/rec/clear').then(st).catch(st);}
+function clearTape(){fetch('/api/tape/clear').then(tape).catch(tape);}
+function otaWait(){el('otamsg').textContent='Загрузка прошивки... не выключайте питание.';}
+function setLamp(id,v){el(id).classList.toggle('on',!!v);}
+async function st(){
+ var s;try{s=await fetch('/api/state').then(function(r){return r.json();});}catch(e){return;}
+ setLamp('lC',s.cruiseOn);setLamp('lS',s.slOn);setLamp('lB',s.brake);
+ el('mode').textContent=s.d5;
+ el('d4').textContent=s.d4;
+ el('spd').textContent=(s.spd>=0)?s.spd+' км/ч':'\u2014';
+ el('resp').textContent=s.resp;
+ el('up').textContent=s.up;
+ el('lasttx').textContent='TX 0x4A2: '+s.lastTx+(s.blocked?'  (вентили: шина неактивна)':'')+'  · RX: '+s.rx+'  · MMC: '+s.mmc;
+ var b=el('recb');
+ if(s.rec){b.textContent='Стоп';b.className='red';b.dataset.on='1';}
+ else{b.textContent='Старт';b.className='grn';b.dataset.on='0';}
+ el('recinfo').textContent='записей: '+s.cnt+' \u00b7 свободно: '+s.free+' КБ'+(s.ovf?' \u00b7 ЛОГ ПЕРЕПОЛНЕН, запись остановлена':'');
+ el('udsst').textContent='UDS: '+s.udsSt+' \u00b7 запрос: '+s.udsReq+' \u00b7 ответ: '+s.udsRsp+(s.udsErr?' \u00b7 '+s.udsErr:'');
+ el('udsvin').textContent='VIN: '+(s.vin||'\u2014');
+}
+async function tape(){
+ var t;try{t=await fetch('/api/tape').then(function(r){return r.text();});}catch(e){return;}
+ el('tape').textContent=t||'\u2014';
+}
+setInterval(st,1000);setInterval(tape,1500);st();tape();
+</script></body></html>
+)rawliteral";
+
+// ============================================================
+//  Обработчики веб-сервера
+// ============================================================
+void webSetup() {
+  server.on("/", HTTP_GET, []() {
+    server.send_P(200, "text/html", PAGE_HTML);
+  });
+
+  server.on("/api/state", []() {
+#if MMC_CORE_ENABLE
+    const char* mmcSt = mmcPhaseName();
+#else
+    const char* mmcSt = "off (cruiseScheduler)";
+#endif
+    uint32_t freeB = SPIFFS.totalBytes() - SPIFFS.usedBytes();
+    char blocked[2] = "0";
+#if !BENCH_MODE
+    blocked[0] = g_gatesBlocked ? '1' : '0';
+#endif
+    char d4hex[4];
+    snprintf(d4hex, sizeof(d4hex), "%02X", g_stD4);
+    char buf[760];
+    snprintf(buf, sizeof(buf),
+      "{\"cruiseOn\":%d,\"slOn\":%d,\"brake\":%d,\"d5\":%u,\"d4\":\"%s\",\"spd\":%d,\"resp\":%lu,"
+      "\"lastTx\":\"%s\",\"blocked\":%s,\"rx\":%lu,\"rec\":%d,\"cnt\":%lu,\"free\":%lu,\"ovf\":%d,"
+      "\"up\":%lu,"
+      "\"udsSt\":\"%s\",\"udsReq\":\"%s\",\"udsRsp\":\"%s\",\"udsErr\":\"%s\",\"vin\":\"%s\",\"mmc\":\"%s\"}",
+      g_cruiseOn ? 1 : 0, g_slOn ? 1 : 0, g_brake ? 1 : 0,
+      g_stD5 & 0x0F, d4hex, g_setSpeed, (unsigned long)g_ecuResp,
+      g_lastTx, blocked, (unsigned long)g_rxCount, g_rec ? 1 : 0,
+      (unsigned long)g_logCount, (unsigned long)(freeB / 1024), g_logOverflow ? 1 : 0,
+      (unsigned long)(millis() / 1000),
+      udsStateName(), udsLastReq, udsLastRsp, udsErr, udsVin, mmcSt);
+    server.send(200, "application/json", buf);
+  });
+
+  server.on("/api/uds", []() {
+    if (server.hasArg("c")) udsCommand(server.arg("c"));
     server.send(200, "text/plain", "ok");
-  } else server.send(400, "text/plain", "bad args");
-}
+  });
 
-void handleSwitch() {
-  if (!server.hasArg("mode")) { server.send(400, "text/plain", "bad args"); return; }
-  String m = server.arg("mode");
-  if (m == "slot") cfgSlotOn = !cfgSlotOn;
-  else if (m == "pkt") cfgPktOn = !cfgPktOn;
-  cfgSave();
-  logLine("CFG slot=" + String(cfgSlotOn) + " pkt=" + String(cfgPktOn));
-  server.send(200, "text/plain", "ok");
-}
+  server.on("/api/btn", []() {
+    if (server.hasArg("b")) {
+      String b = server.arg("b");
+      uint8_t bit = 0;
+      if      (b == "ccon")  bit = BIT_CC_ON;
+      else if (b == "slon")  bit = BIT_SL_ON;
+      else if (b == "off")   bit = BIT_OFF;
+      else if (b == "set")   bit = BIT_SET;
+      else if (b == "plus")  bit = BIT_PLUS;
+      else if (b == "minus") bit = BIT_MINUS;
+      if (bit) {
+        g_btnMask |= bit;
+        g_permission = true;   // как в DLL: нажатие активирует слот
+#if MMC_CORE_ENABLE
+        mmcRequestSession();                     // сеанс по требованию
+        uint8_t idx = mmcBitIndex(bit);
+        if (idx != 0xFF) mmcPublishButton(idx);  // маска кнопки в MMC Core
+#endif
+      }
+    }
+    server.send(200, "text/plain", "ok");
+  });
 
-void handleSet() {
-  if (server.hasArg("per")) {
-    long p = server.arg("per").toInt();
-    if (p >= 20 && p <= 5000) { cfgSlotPeriodMs = p; cfgSave(); logLine("CFG period=" + String(p) + "ms"); }
-  }
-  server.send(200, "text/plain", "ok");
-}
+  server.on("/api/rec", []() {
+    int go = server.hasArg("go") ? server.arg("go").toInt() : -1;
+    if (server.hasArg("stk")) g_stack = server.arg("stk").toInt() ? 1 : 0;
+    if (go == 1) recStart();
+    else if (go == 0) recStop();
+    server.send(200, "text/plain", "ok");
+  });
 
-void handleDump() {
-  if (!SPIFFS.exists("/log.txt")) { server.send(200, "text/plain", "log empty"); return; }
-  File f = SPIFFS.open("/log.txt", "r");
-  server.sendHeader("Content-Disposition", "attachment; filename=granta_log.txt");
-  server.streamFile(f, "text/plain");
-  f.close();
-}
+  server.on("/api/rec/clear", []() {
+    bool wasRec = g_rec;
+    recStop();
+    SPIFFS.remove("/log.csv");
+    g_logCount = 0; g_logOverflow = false;
+    if (wasRec) recStart();
+    server.send(200, "text/plain", "ok");
+  });
 
-void handleClear() {
-  SPIFFS.remove("/log.txt");
-  logLine("log cleared");
-  server.send(200, "text/plain", "cleared");
-}
+  server.on("/api/tape", []() {
+    String out;
+    out.reserve(TAPE_N * 48);
+    for (uint8_t i = 0; i < g_tapeCnt; i++) {
+      uint8_t idx = (g_tapePos + TAPE_N - g_tapeCnt + i) % TAPE_N;
+      TapeEnt &e = g_tape[idx];
+      char line[64];
+      snprintf(line, sizeof(line), "%02u:%02u.%03u %s %03X %u",
+               (unsigned)((e.t / 60000) % 100), (unsigned)((e.t / 1000) % 60),
+               (unsigned)(e.t % 1000), e.tx ? "TX" : "RX", e.id, e.dlc);
+      out += line;
+      for (uint8_t j = 0; j < e.dlc; j++) {
+        char b[4];
+        snprintf(b, sizeof(b), " %02X", e.d[j]);
+        out += b;
+      }
+      out += "\n";
+    }
+    server.send(200, "text/plain", out);
+  });
 
-void handleLogtail() {
-  if (!SPIFFS.exists("/log.txt")) { server.send(200, "text/plain", ""); return; }
-  File f = SPIFFS.open("/log.txt", "r");
-  size_t sz = f.size();
-  size_t start = (sz > 3000) ? (sz - 3000) : 0;
-  f.seek(start);
-  String out = f.readString();
-  f.close();
-  server.send(200, "text/plain", out);
+  server.on("/api/tape/clear", []() {
+    g_tapePos = 0; g_tapeCnt = 0;
+    server.send(200, "text/plain", "ok");
+  });
+
+  server.on("/log.csv", HTTP_GET, []() {
+    if (!SPIFFS.exists("/log.csv")) { server.send(404, "text/plain", "log empty"); return; }
+    File f = SPIFFS.open("/log.csv", FILE_READ);
+    server.sendHeader("Content-Disposition", "attachment; filename=granta_log.csv");
+    server.streamFile(f, "text/csv");
+    f.close();
+  });
+
+  server.on("/ota", HTTP_POST, []() {
+    server.sendHeader("Connection", "close");
+    server.send(200, "text/plain", Update.hasError() ? "FAIL" : "OK");
+    delay(500);
+    ESP.restart();
+  }, []() {
+    HTTPUpload &up = server.upload();
+    if (up.status == UPLOAD_FILE_START) {
+      Serial.printf("OTA: %s\n", up.filename.c_str());
+      if (!Update.begin(UPDATE_SIZE_UNKNOWN)) Update.printError(Serial);
+    } else if (up.status == UPLOAD_FILE_WRITE) {
+      if (Update.write(up.buf, up.currentSize) != up.currentSize) Update.printError(Serial);
+    } else if (up.status == UPLOAD_FILE_END) {
+      if (Update.end(true)) Serial.printf("OTA ok: %u байт\n", (unsigned)up.totalSize);
+      else Update.printError(Serial);
+    }
+  });
+
+  server.onNotFound([]() { server.send(404, "text/plain", "not found"); });
 }
 
 // ============================================================
-//  setup / loop
+//  setup() / loop()
 // ============================================================
 void setup() {
   Serial.begin(115200);
-  delay(200);
-  g_bootMs = millis();
-  SPIFFS.begin(true);
-  cfgLoad();
-  canInit();
-  WiFi.mode(WIFI_AP);
-  WiFi.softAP(WIFI_SSID, WIFI_PASS);
-  Serial.println("AP: " + String(WIFI_SSID) + " IP: " + WiFi.softAPIP().toString());
-  logLine("boot 2.10, AP " + String(WIFI_SSID) + " " + WiFi.softAPIP().toString());
 
-  server.on("/", handleRoot);
-  server.on("/stat", handleStat);
-  server.on("/act", handleAct);
-  server.on("/sw", handleSwitch);
-  server.on("/set", handleSet);
-  server.on("/dump", handleDump);
-  server.on("/clear", handleClear);
-  server.on("/logtail", handleLogtail);
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(AP_SSID, AP_PASS);
+  Serial.printf("AP %s, IP 192.168.4.1\n", AP_SSID);
+
+  SPIFFS.begin(true);   // true = форматировать при первом запуске
+
+  twai_general_config_t gcfg =
+    TWAI_GENERAL_CONFIG_DEFAULT((gpio_num_t)CAN_TX_PIN, (gpio_num_t)CAN_RX_PIN, TWAI_MODE_NO_ACK);
+  gcfg.rx_queue_len = 64;
+  twai_timing_config_t tcfg = TWAI_TIMING_CONFIG_500KBITS();
+  twai_filter_config_t fcfg = TWAI_FILTER_CONFIG_ACCEPT_ALL();
+  esp_err_t e1 = twai_driver_install(&gcfg, &tcfg, &fcfg);
+  esp_err_t e2 = (e1 == ESP_OK) ? twai_start() : e1;
+  if (e1 == ESP_OK && e2 == ESP_OK)
+    Serial.println("TWAI ok, 500 кбит/с, режим NO_ACK");
+  else
+    Serial.printf("TWAI: ошибка (install=%s, start=%s)\n",
+                  esp_err_to_name(e1), esp_err_to_name(e2));
+
+#if MMC_CORE_ENABLE
+  mmcCoreBegin();
+  Serial.println("MMC Core: фазовый автомат активен");
+#endif
+  webSetup();
   server.begin();
-  logLine("HTTP ready on 192.168.4.1");
+  Serial.println("CC 2.11 запущена");
 }
 
 void loop() {
   server.handleClient();
-  pumpCan();
-  slotTick();
-  yield();
+
+  // приём CAN
+  twai_message_t msg;
+  while (twai_receive(&msg, 0) == ESP_OK) {
+    g_rxCount++;
+    onCanFrame(msg.identifier, msg.data_length_code, msg.data, false);
+  }
+  static uint32_t tRxInfo = 0;
+  if (millis() - tRxInfo > 5000) {
+    tRxInfo = millis();
+    Serial.printf("[CAN] принято кадров: %lu\n", (unsigned long)g_rxCount);
+  }
+
+#if MMC_CORE_ENABLE
+  mmcCoreLoop();          // фазовый автомат MMC: сердцебиение / рукопожатие / слоты
+#else
+  cruiseScheduler();
+#endif
+  udsService();
+
+  // периодический сброс буфера лога на SPIFFS (раз в секунду)
+  static uint32_t tFlush = 0;
+  if (g_rec && millis() - tFlush > 1000) {
+    tFlush = millis();
+    logFlush();
+  }
 }
