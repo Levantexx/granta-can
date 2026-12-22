@@ -1,13 +1,14 @@
 /*
- *  mmc_core 1.6.4-test  —  Lada Granta FL, круиз-контроль на ESP32-S3 N16R8
+ *  mmc_core 1.6.5-test  —  Lada Granta FL, круиз-контроль на ESP32-S3 N16R8
  *  ------------------------------------------------------------------
- *  Что изменилось в 1.6.4-test относительно 1.6.3:
- *   1. Периодика шлёт ТОЛЬКО рукопожатие 02 10 03 (без соседнего опроса) —
- *      тест гипотезы: ЭБУ просил темп 40 мс и захлёбывался двумя запросами.
- *   2. parseUds разбирает Flow Control (31 00 28 = WAIT и т.п.) и выводит
- *      это в регистры и красную строку.
- *   3. Из 1.6.3 сохранено: буферизованная запись журнала, кнопка СТОП,
- *      AP_SSID = "cangr", ISO-TP формат TX, разбор 50 03 / 41 0D / 7F.
+ *  Что изменилось в 1.6.5-test относительно 1.6.4-test:
+ *   1. Машина состояний запроса: один запрос в шину -> ждём ответ до 3 с
+ *      (WAIT продлевает ожидание), тишина -> пауза 500 мс -> повтор.
+ *      Раньше запросы сыпались каждые 500 мс поверх ещё неотвеченных.
+ *   2. После открытого сеанса (50 03) периодика шлёт 01 0D, до сеанса — 10 03.
+ *   3. ОПРОС ЭБУ: 10 03 -> пауза 150 мс -> 01 0D (последовательность).
+ *   4. При повторяющихся WAIT красная строка подсказывает выключить зажигание.
+ *   5. Сохранено: буферная запись, СТОП, AP_SSID "cangr", разбор 50/41/7F/FC.
 */
 
 #include <Arduino.h>
@@ -18,15 +19,18 @@
 #include <LittleFS.h>
 #include <driver/twai.h>
 
-#define FW_VERSION     "1.6.4-test"
+#define FW_VERSION     "1.6.5-test"
 #define AP_SSID        "cangr"
 #define CAN_TX_PIN     GPIO_NUM_16
 #define CAN_RX_PIN     GPIO_NUM_17
 #define LOG_PATH       "/mmc_log.txt"
 #define LOG_MAX_BYTES  (1400UL * 1024UL)
 #define RAM_LOG_LINES  150
-#define FLUSH_INTERVAL 1000      // мс между сбросами буфера записи
-#define FLUSH_SIZE     1500      // байт буфера до принудительного сброса
+#define FLUSH_INTERVAL 1000
+#define FLUSH_SIZE     1500
+#define RESP_TIMEOUT   3000      // мс ожидания ответа на запрос
+#define RETRY_PAUSE    500       // мс паузы после тишины
+#define POLL_PERIOD    500       // мс период опроса при открытом сеансе
 
 WebServer server(80);
 
@@ -40,20 +44,28 @@ struct St {
   bool  lampCruise = false;
   bool  lampSl     = false;
   bool  recording  = false;
-  bool  modeFull   = true;   // true = ПОЛНЫЙ ДАМП, false = ТОЛЬКО КРУИЗ
+  bool  modeFull   = true;
   uint8_t fsm = 0;
   String e2c = "--";
   String e2d = "0";
   String ad8 = "0x0";
-  String idCmd = "010D";
+  String idCmd = "1003";
   String lastErr = "";
 } st;
+
+// --- машина состояний UDS-транзакции ---
+enum TxState { TX_IDLE, TX_AWAIT };
+TxState txState = TX_IDLE;
+uint32_t txNextAt = 0;       // когда можно послать следующий запрос
+uint32_t txDeadline = 0;     // до какого момента ждём ответ
+uint8_t  waitCount = 0;
+bool     pollPending = false;
+uint32_t pollAt = 0;
 
 uint32_t recBytes = 0;
 String ramLog[RAM_LOG_LINES];
 int ramHead = 0, ramCount = 0;
 
-// буфер записи
 String flushBuf = "";
 uint32_t lastFlush = 0;
 File logFile;
@@ -67,10 +79,6 @@ static const uint32_t ID_EXTRA   = 0x4A2;
 static const uint8_t FRM_HANDSHAKE[8] = {0x02,0x10,0x03,0x00,0x00,0x00,0x00,0x00};
 static const uint8_t FRM_POLL[8]      = {0x02,0x01,0x0D,0x00,0x00,0x00,0x00,0x00};
 
-/*  КОМАНДНЫЕ КАДРЫ КНОПОК КРУИЗА (MAIN/SET/UP/DOWN/OFF...)
- *  TODO: точные байты из DLL. Пока кнопки работают на уровне
- *  внутреннего состояния и журнала, в шину ничего не уходят.
- */
 static const uint8_t CMD_MAIN_ON[8]   = {0};
 static const uint8_t CMD_MAIN_OFF[8]  = {0};
 static const uint8_t CMD_SET[8]       = {0};
@@ -133,7 +141,7 @@ void fileLogAppend(const String& line) {
     flushLog();
   if (recBytes > LOG_MAX_BYTES) {
     logStopRecording();
-    st.lastErr = "Журнал заполнен (" + String(LOG_MAX_BYTES/1024) + " КБ), запись остановлена";
+    st.lastErr = "Журнал заполнен, запись остановлена";
   }
 }
 
@@ -170,19 +178,27 @@ void canSend(uint32_t id, const uint8_t* d, uint8_t len) {
 void parseUds(const uint8_t* d, uint8_t len) {
   if (len < 2) return;
   uint8_t pci = d[0] >> 4;
+
   if (pci == 3) {                        // Flow Control от ЭБУ
     uint8_t fs = d[0] & 0x0F;
     st.e2c = "FC";
     st.e2d = hex8(d[1]);
-    if (fs == 1)
+    if (fs == 1) {
+      waitCount++;
+      txDeadline = millis() + 2000;      // WAIT продлевает ожидание
       st.lastErr = "ЭБУ: WAIT (STmin " + String(d[2]) + " мс)";
-    else if (fs == 0)
+      if (waitCount >= 4)
+        st.lastErr = "ЭБУ держит WAIT x" + String(waitCount) +
+                     " — выключи зажигание на 30 с и попробуй снова";
+    } else if (fs == 0) {
       st.lastErr = "ЭБУ: CTS (BS=" + hex8(d[1]) + " STmin " + String(d[2]) + " мс)";
-    else
+    } else {
       st.lastErr = "ЭБУ: Overflow";
+    }
     return;
   }
   if (pci != 0) return;                  // одиночные кадры (SF)
+
   uint8_t n = d[0] & 0x0F;
   const uint8_t* p = d + 1;
   if (n >= 2 && p[0] == 0x50) {
@@ -190,12 +206,22 @@ void parseUds(const uint8_t* d, uint8_t len) {
     st.e2c = "50";
     st.e2d = hex8(p[1]);
     st.fsm = 1;
+    st.lastErr = "СЕАНС ОТКРЫТ (50 " + hex8(p[1]) + ")";
+    txState = TX_IDLE;
+    txNextAt = millis() + POLL_PERIOD;
+    waitCount = 0;
   } else if (n >= 3 && p[0] == 0x41 && p[1] == 0x0D) {
     st.speed = p[2];
+    st.e2c = "41";
+    st.e2d = hex8(p[2]);
+    txState = TX_IDLE;
+    txNextAt = millis() + POLL_PERIOD;
   } else if (n >= 3 && p[0] == 0x7F) {
     st.e2c = "7F";
     st.e2d = hex8(p[1]);
     st.lastErr = "UDS NRC 0x" + hex8(p[2]) + " (сервис 0x" + hex8(p[1]) + ")";
+    txState = TX_IDLE;
+    txNextAt = millis() + RETRY_PAUSE;
   }
 }
 
@@ -218,12 +244,6 @@ void canTask() {
   twai_message_t rx;
   while (twai_receive(&rx, 0) == ESP_OK)
     rxProcess(rx);
-}
-
-void txPeriodic() {
-  // ТЕСТ: только рукопожатие, без опроса — проверяем реакцию ЭБУ
-  canSend(ID_ECU_REQ, FRM_HANDSHAKE, 8);
-  st.idCmd = "1003";
 }
 
 // ================= ВЕБ =================
@@ -267,7 +287,7 @@ a{color:#6cf}
    <span class="dot" id="dCr"></span>КРУИЗ<span class="dot" id="dSl"></span>SL</div>
  <div>скорость <b id="spd">0</b> км/ч | уставка <b id="set">0</b> км/ч</div>
  <div>Регистры: e2c=<span id="e2c">--</span> e2d=<span id="e2d">0</span>
-   fsm=<span id="fsmr">0</span> ad8=<span id="ad8">0x0</span> id=<span id="idc">030D</span></div>
+   fsm=<span id="fsmr">0</span> ad8=<span id="ad8">0x0</span> id=<span id="idc">1003</span></div>
  <div>Память журнала (LittleFS): свободно <b id="mem">?</b> КБ из <b id="memt">?</b> КБ</div>
  <div>Запись: <b id="rec">ВЫКЛ</b> | режим: <b id="mode">ПОЛНЫЙ ДАМП</b></div>
  <div class="err" id="err"></div>
@@ -363,23 +383,24 @@ void handleBtn() {
     // canSend(ID_ECU_REQ, CMD_MAIN_ON / CMD_MAIN_OFF, 8);  // TODO: байты из DLL
   } else if (b == "SET") {
     if (st.cruiseMain && st.speed > 0) st.setpoint = st.speed;
-    // canSend(ID_ECU_REQ, CMD_SET, 8);  // TODO
   } else if (b == "SETSL") {
     if (st.cruiseMain && st.speed > 0) { st.setpoint = st.speed; st.cruiseSl = true; }
-    // canSend(ID_ECU_REQ, CMD_SET_SL, 8);  // TODO
   } else if (b == "UP") {
     if (st.cruiseMain) st.setpoint++;
-    // canSend(ID_ECU_REQ, CMD_UP, 8);  // TODO
   } else if (b == "DOWN") {
     if (st.cruiseMain) st.setpoint--;
-    // canSend(ID_ECU_REQ, CMD_DOWN, 8);  // TODO
   } else if (b == "OFF") {
     st.cruiseMain = false; st.cruiseSl = false; st.setpoint = 0; st.fsm = 0;
-    // canSend(ID_ECU_REQ, CMD_OFF, 8);  // TODO
   } else if (b == "CLOSE") {
     st.sessionOpen = false; st.fsm = 0; st.e2c = "--";
   } else if (b == "POLL") {
-    canSend(ID_ECU_REQ, FRM_POLL, 8);
+    // правильная последовательность: рукопожатие -> пауза 150 мс -> опрос
+    canSend(ID_ECU_REQ, FRM_HANDSHAKE, 8);
+    pollPending = true;
+    pollAt = millis() + 150;
+    txState = TX_AWAIT;
+    txDeadline = millis() + RESP_TIMEOUT;
+    waitCount = 0;
     st.idCmd = "010D";
   }
   String j; buildApi(j);
@@ -491,14 +512,32 @@ void setup() {
   setupWeb();
 }
 
-uint32_t lastTx = 0;
+uint32_t lastFlushCheck = 0;
 void loop() {
   canTask();
-  if (millis() - lastTx >= 500) {
-    lastTx = millis();
-    txPeriodic();
+
+  // ОПРОС ЭБУ: досылаем вторую ступень последовательности
+  if (pollPending && (int32_t)(millis() - pollAt) >= 0) {
+    pollPending = false;
+    canSend(ID_ECU_REQ, FRM_POLL, 8);
   }
-  if (st.recording && flushBuf.length() > 0 && millis() - lastFlush >= FLUSH_INTERVAL)
+
+  // Периодика: один запрос -> ждём ответ -> тишина -> пауза -> повтор
+  if (txState == TX_IDLE && (int32_t)(millis() - txNextAt) >= 0) {
+    const uint8_t* frm = st.sessionOpen ? FRM_POLL : FRM_HANDSHAKE;
+    canSend(ID_ECU_REQ, frm, 8);
+    st.idCmd = st.sessionOpen ? "010D" : "1003";
+    txState = TX_AWAIT;
+    txDeadline = millis() + RESP_TIMEOUT;
+  }
+  if (txState == TX_AWAIT && (int32_t)(millis() - txDeadline) >= 0) {
+    txState = TX_IDLE;
+    txNextAt = millis() + RETRY_PAUSE;
+  }
+
+  if (st.recording && flushBuf.length() > 0 && millis() - lastFlush >= FLUSH_INTERVAL) {
+    lastFlush = millis();
     flushLog();
+  }
   server.handleClient();
 }
