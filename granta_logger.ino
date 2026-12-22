@@ -1,5 +1,5 @@
 /*
- *  mmc_core 1.7.0-core — Lada Granta FL, круиз-контроль на ESP32-S3 N16R8
+ *  mmc_core 1.7.7-core — Lada Granta FL, круиз-контроль на ESP32-S3 N16R8
  *  ------------------------------------------------------------------
  *  СЛИЯНИЕ: ядро MMC CAN CORE v1.21 (порт mmc_can_cortex.dll) + скетч 1.6.5.
  *  1.7.3: индикация перестроена по инструкции DLL — вместо картинок state_N
@@ -11,13 +11,16 @@
  *         РЭ-слой мигания: нажатие CC/SL заводит окно ожидания 5 с; без
  *         подтверждения ЭБУ — жёлтый мигает до статуса «активен», «выключен»
  *         или OFF. Тишина ЭБУ 3 с — возврат индикации в «?».
- *  1.7.5: ИСПРАВЛЕНО смещение шаблонов (нагрузка = tpl+6, было tpl+4 —
- *         в кадры уходили байты ID: 7E0: 07 E0 02 10 01...). hs_ctx расширен
- *         0x80 -> 0x90 (запись за границей буфера). Добавлен харденинг RX.
- *  1.7.6: харденинг доработан: error-passive на ПУСТОЙ шине (наши кадры никто
- *         не ACK-ит — стенд или зажигание выкл) больше НЕ вызывает рестарт
- *         драйвера: рестарт только по bus-off или 30 мусорным кадрам RX
- *         подряд. Счётчики RX (валидные/мусор/рестарты) — на странице.
+ *  1.7.5: исправлено смещение нагрузки шаблонов (+4 -> +6) во всех трёх
+ *         точках отправки; hs_ctx расширен до 0x90; харденинг RX (фильтр
+ *         битых кадров, счётчики, восстановление TWAI).
+ *  1.7.6: рестарт TWAI больше не по error-passive (на пустой шине это норма,
+ *         наши кадры никто не подтверждает) — только bus-off и мусорный
+ *         поток RX; заметка о пустой шине раз в 30 с; на странице строка
+ *         «RX: валидных/мусорных/рестартов».
+ *  1.7.7: фикс сборки 1.7.6 — объявления счётчиков RX и чтение флага
+ *         error-passive из twai_status_info_t (TWAI_STATE_ERROR_PASSIVE
+ *         в ESP-IDF не существует).
  *
  *  Роли:
  *   - ЯДРО (разделы ЯДРО-0..ЯДРО-11): логика DLL один в один — шаблоны кадров
@@ -51,7 +54,7 @@
 #include <LittleFS.h>
 #include <driver/twai.h>
 
-#define FW_VERSION     "1.7.6-core"
+#define FW_VERSION     "1.7.7-core"
 #define AP_SSID        "CanGR"
 #define AP_PASS        "granta2026"
 #define CAN_TX_PIN     GPIO_NUM_16
@@ -104,6 +107,15 @@ uint32_t pollAt = 0;
 uint32_t txPauseUntil = 0;       // ПАУЗА периодики (кнопка ПАУЗА 20С)
 uint32_t adaHoldUntil = 0;       // конец "удержания" UP/DOWN
 uint32_t fsmLastTick = 0;
+
+// качество приёма RX (v1.7.7): счётчики для страницы и вотчдога
+uint32_t rxValidTotal   = 0;   // валидных кадров принято
+uint32_t rxGarbageTotal = 0;   // отброшено мусорных кадров
+uint32_t rxGarbageRun   = 0;   // мусорных подряд (порог рестарта 30)
+uint32_t lastRxValidAt  = 0;   // millis() последнего валидного кадра
+uint32_t rxRestartCount = 0;   // сколько раз восстанавливали драйвер
+uint32_t lastEpNoteAt   = 0;   // последняя заметка про error-passive
+bool     rxWasBusOff    = false;
 
 // очередь событий кнопок FSM (порт очереди 0x10001694)
 #define FSMQ_LEN 8
@@ -389,7 +401,7 @@ static void mmc_rx_dispatch(void) {
 }
 
 // --- ЯДРО-10: рукопожатие (порт FUN_text_10004470, шаг 1) ---
-static uint8_t hs_ctx[0x90];           // контекст 0x10026C14: +0x6C буфер кадра
+static uint8_t hs_ctx[0x90];   // 0x6C+0x0E+14 = 0x88 — с запасом до 0x90           // контекст 0x10026C14: +0x6C буфер кадра
 
 static void mmc_handshake_step1(void) {
     if (G.dcc == 0) return;            // гейт dcc
@@ -587,9 +599,31 @@ void parseUds(const uint8_t* d, uint8_t len) {
   }
 }
 
+// восстановление драйвера TWAI (харденинг RX, v1.7.7)
+void twaiRestore(const char* reason) {
+  rxRestartCount++;
+  rxGarbageRun = 0;
+  char line[80];
+  snprintf(line, sizeof(line), "%lu [RX] восстановление драйвера (%s), №%lu",
+           (unsigned long)millis(), reason, (unsigned long)rxRestartCount);
+  ramLogPush(String(line));
+  fileLogAppend(String(line));
+  twai_stop();
+  twai_driver_uninstall();
+  twai_general_config_t g = TWAI_GENERAL_CONFIG_DEFAULT(CAN_TX_PIN, CAN_RX_PIN, TWAI_MODE_NORMAL);
+  twai_timing_config_t  t = TWAI_TIMING_CONFIG_500KBITS();
+  twai_filter_config_t  f = TWAI_FILTER_CONFIG_ACCEPT_ALL();
+  if (twai_driver_install(&g, &t, &f) == ESP_OK && twai_start() == ESP_OK)
+    lastRxValidAt = millis();
+  else
+    st.lastErr = "TWAI: не восстановить драйвер";
+}
+
 void rxProcess(const twai_message_t& rx) {
-  // Харденинг RX: битые кадры не логируем и не отдаём парсеру
-  if (rx.data_length_code == 0 || rx.data_length_code > 8 || rx.identifier > 0x7FF) {
+  // харденинг RX: битый кадр не логируем, не парсим и не отдаём ядру
+  bool bad = (rx.data_length_code == 0 || rx.data_length_code > 8 ||
+              rx.identifier < 0x100 || rx.identifier > 0x7FF);
+  if (bad) {
     rxGarbageTotal++;
     if (++rxGarbageRun >= 30) twaiRestore("мусорный поток RX");
     return;
@@ -613,53 +647,32 @@ void rxProcess(const twai_message_t& rx) {
   rxQPush(rx.identifier, rx.data_length_code, rx.data);
 }
 
-// --- ХАРДЕНИНГ RX (v1.7.6) ---
-static uint32_t rxValidTotal = 0;    // валидных кадров принято
-static uint32_t rxGarbageTotal = 0;  // отброшено мусорных кадров
-static uint32_t rxGarbageRun = 0;    // мусорных кадров подряд
-static uint32_t restoreCount = 0;    // перезапусков драйвера
-static uint32_t lastRestoreAt = 0;
-static uint32_t lastEpNoteAt = 0;
-static uint32_t lastRxValidAt = 0;
-
-static void twaiRestore(const char* reason) {
-    if (millis() - lastRestoreAt < 10000) return;  // не чаще раза в 10 с
-    lastRestoreAt = millis();
-    restoreCount++;
-    twai_stop();
-    twai_start();
-    char line[100];
-    snprintf(line, sizeof(line), "%lu RX: восстановление драйвера (%s), №%lu",
-             (unsigned long)millis(), reason, (unsigned long)restoreCount);
-    ramLogPush(String(line));
-    fileLogAppend(String(line));
-    rxGarbageRun = 0;
-}
-
-static void canWatchdog() {
-    twai_status_info_t si;
-    if (twai_get_status_info(&si) != ESP_OK) return;
-    if (si.state == TWAI_STATE_BUS_OFF) {
-        twaiRestore("bus-off");
-    } else if (si.state == TWAI_STATE_ERROR_PASSIVE) {
-        // На пустой шине (стенд, зажигание выкл) наши кадры никто не
-        // подтверждает — контроллер сам уходит в error-passive. Рестарт
-        // тут ничего не лечит: только заметка раз в 30 с.
-        if (millis() - lastEpNoteAt > 30000) {
-            lastEpNoteAt = millis();
-            if (rxValidTotal == 0 || millis() - lastRxValidAt > 5000)
-                logMsg("error-passive: шина пуста — наши кадры никто не подтверждает (стенд или зажигание выкл)");
-            else
-                logMsg("error-passive: ошибки на живой шине, наблюдаем");
-        }
-    }
-}
-
 void canTask() {
   twai_message_t rx;
   while (twai_receive(&rx, 0) == ESP_OK)
     rxProcess(rx);
-  canWatchdog();
+}
+
+// вотчдог CAN (v1.7.7): рестарт только по bus-off или мусорному потоку RX.
+// error-passive на пустой шине — норма (наши кадры никто не подтверждает),
+// поэтому вместо рестарта — заметка в журнал раз в 30 с.
+void canWatchdog() {
+  twai_status_info_t si;
+  if (twai_get_status_info(&si) != ESP_OK) return;
+  if (si.state == TWAI_STATE_BUS_OFF) {
+    if (!rxWasBusOff) {
+      rxWasBusOff = true;
+      twaiRestore("bus-off");
+    }
+    return;
+  }
+  rxWasBusOff = false;
+  if (si.error_passive && lastRxValidAt != 0 &&
+      millis() - lastRxValidAt > 5000 &&
+      millis() - lastEpNoteAt > 30000) {
+    lastEpNoteAt = millis();
+    logMsg("error-passive: шина пуста — наши кадры никто не подтверждает (стенд или зажигание выкл)");
+  }
 }
 
 // ================= ЖУРНАЛ =================
@@ -797,7 +810,7 @@ a{color:#6cf}
    c2=<b id="c2">0</b></div>
  <div>Регистры: e2c=<span id="e2c">--</span> e2d=<span id="e2d">0</span>
    fsm=<span id="fsmr">0</span> id=<span id="idc">1001</span></div>
- <div>RX: валидных <b id="rxv">0</b> | мусорных <b id="rxg">0</b> | рестартов <b id="rxt">0</b></div>
+ <div>RX: валидных <b id="rxv">0</b> / мусорных <b id="rxg">0</b> / рестартов <b id="rxr">0</b></div>
  <div>Память журнала: свободно <b id="mem">?</b> КБ из <b id="memt">?</b> КБ</div>
  <div>Запись: <b id="rec">ВЫКЛ</b> | режим: <b id="mode">ПОЛНЫЙ ДАМП</b></div>
  <div class="err" id="err"></div>
@@ -871,10 +884,10 @@ function refresh(j){
  document.getElementById('e2c').textContent=j.e2c;
  document.getElementById('e2d').textContent=j.e2d;
  document.getElementById('fsmr').textContent=j.fsm;
+ document.getElementById('idc').textContent=j.idc;
  document.getElementById('rxv').textContent=j.rxv;
  document.getElementById('rxg').textContent=j.rxg;
- document.getElementById('rxt').textContent=j.rxt;
- document.getElementById('idc').textContent=j.idc;
+ document.getElementById('rxr').textContent=j.rxr;
  document.getElementById('mem').textContent=j.mem;
  document.getElementById('memt').textContent=j.memt;
  document.getElementById('rec').textContent=j.rec?'ЗАПИСЬ':'ВЫКЛ';
@@ -918,11 +931,11 @@ void buildApi(String& out) {
   out += "\"e2d\":\"" + jsonEscape(G.e2d ? hex8(G.e2d) : String("0")) + "\",";
   out += "\"ad8\":\"0x" + jsonEscape(hex8((uint8_t)(G.ad8 & 0xFF))) + "\",";
   out += "\"idc\":\"" + jsonEscape(st.idCmd) + "\",";
+  out += "\"rxv\":" + String(rxValidTotal & 0xFFFFFF) + ",";
+  out += "\"rxg\":" + String(rxGarbageTotal & 0xFFFFFF) + ",";
+  out += "\"rxr\":" + String(rxRestartCount & 0xFFFF) + ",";
   out += "\"mem\":" + String(total - used) + ",";
   out += "\"memt\":" + String(total) + ",";
-  out += "\"rxv\":" + String(rxValidTotal) + ",";
-  out += "\"rxg\":" + String(rxGarbageTotal) + ",";
-  out += "\"rxt\":" + String(restoreCount) + ",";
   out += "\"rec\":" + String(st.recording ? 1 : 0) + ",";
   out += "\"mode\":" + String(st.modeFull ? 1 : 0) + ",";
   out += "\"err\":\"" + jsonEscape(st.lastErr) + "\",";
@@ -1176,6 +1189,7 @@ void setup() {
 
 void loop() {
   canTask();                         // шина -> журнал/разбор/очередь ядра
+  canWatchdog();                     // контроль состояния TWAI
   mmc_core_tick();                   // ядро: RX-диспетчер, планировщик, рукопожатие
 
   // FSM кнопки: событие из очереди ИЛИ такт авто-повтора при удержании
