@@ -1,21 +1,15 @@
 /*
- *  mmc_core 1.6.2-fix  —  Lada Granta FL, круиз-контроль на ESP32-S3 N16R8
- *  ----------------------------------------------------------------
- *  Правки сборки относительно 1.6.2 (исправляют ошибки CI):
- *   1. Объявлен счётчик recBytes (uint32_t, глобально) — иначе
- *      'recBytes was not declared' в fileLogAppend().
- *   2. PAGE объявлен как массив: const char PAGE[] PROGMEM — иначе
- *      'invalid conversion from const char* to char'.
- *   3. Хвост журнала и текст ошибки экранируются для JSON
- *      (переносы строк и кавычки ломали разбор JSON на странице).
- *
- *  Содержательные правки 1.6.2 сохранены:
- *   - периодика ISO-TP: 02 10 03 ... и 02 01 0D ...
- *   - круизный фильтр журнала: 7E0, 7E8, 35D, 4A2
- *   - скачивание журнала: Content-Disposition + application/octet-stream
- *   - const-корректность rxProcess
- *   - Update.setName() не используется (нет в ядре 2.0.17)
- *   - разбор ответов ЭБУ: 50 03 (сеанс), 41 0D (скорость), 7F (NRC)
+ *  mmc_core 1.6.3  —  Lada Granta FL, круиз-контроль на ESP32-S3 N16R8
+ *  ------------------------------------------------------------------
+ *  Что изменилось в 1.6.3 относительно 1.6.2-fix:
+ *   1. Запись журнала буферизована: файл открывается один раз на время
+ *      записи, строки копятся и сбрасываются пачкой (раз в 1с или при
+ *      1,5 КБ). Это лечит зависание платы при ПОЛНОМ ДАМПЕ.
+ *   2. Добавлена кнопка СТОП рядом со СТАРТ ЗАПИСИ.
+ *   3. Скачивание журнала и OTA сначала корректно закрывают файл записи.
+ *   4. AP_SSID = "cangr" (CAN + Granta).
+ *   5. Сохранено из 1.6.2: ISO-TP периодика, фильтр 7E0/7E8/35D/4A2,
+ *      скачивание файлом, const-правка rxProcess, разбор 50 03 / 41 0D / 7F.
 */
 
 #include <Arduino.h>
@@ -26,38 +20,45 @@
 #include <LittleFS.h>
 #include <driver/twai.h>
 
-#define FW_VERSION     "1.6.2-fix"
-#define AP_SSID        "sangr"
+#define FW_VERSION     "1.6.3"
+#define AP_SSID        "cangr"
 #define CAN_TX_PIN     GPIO_NUM_16
 #define CAN_RX_PIN     GPIO_NUM_17
 #define LOG_PATH       "/mmc_log.txt"
 #define LOG_MAX_BYTES  (1400UL * 1024UL)
 #define RAM_LOG_LINES  150
+#define FLUSH_INTERVAL 1000      // мс между сбросами буфера записи
+#define FLUSH_SIZE     1500      // байт буфера до принудительного сброса
 
 WebServer server(80);
 
 // ================= СОСТОЯНИЕ =================
 struct St {
-  bool  sessionOpen = false;   // рукопожатие 10 03 получило 50 03
+  bool  sessionOpen = false;
   bool  cruiseMain  = false;
   bool  cruiseSl    = false;
-  int   speed    = 0;          // км/ч (из ответа 41 0D)
-  int   setpoint = 0;          // уставка
-  bool  lampCruise = false;    // лампа КРУИЗ
-  bool  lampSl     = false;    // лампа SL
-  bool  recording  = false;   // идёт запись в файл
-  bool  modeFull   = true;    // true = ПОЛНЫЙ ДАМП, false = ТОЛЬКО КРУИЗ
-  uint8_t fsm = 0;             // индекс конечного автомата
-  String e2c = "--";           // ответ на рукопожатие
-  String e2d = "0";            // второй байт последнего ответа ЭБУ
-  String ad8 = "0x0";          // байт 6 последнего кадра 35D (счётчик)
-  String idCmd = "010D";       // последняя отправленная команда
-  String lastErr = "";         // строка ошибок для верхней области state
+  int   speed    = 0;
+  int   setpoint = 0;
+  bool  lampCruise = false;
+  bool  lampSl     = false;
+  bool  recording  = false;
+  bool  modeFull   = true;   // true = ПОЛНЫЙ ДАМП, false = ТОЛЬКО КРУИЗ
+  uint8_t fsm = 0;
+  String e2c = "--";
+  String e2d = "0";
+  String ad8 = "0x0";
+  String idCmd = "010D";
+  String lastErr = "";
 } st;
 
+uint32_t recBytes = 0;       // счётчик записанных байтов (исправление CI)
 String ramLog[RAM_LOG_LINES];
 int ramHead = 0, ramCount = 0;
-uint32_t recBytes = 0;         // правка CI: объявление счётчика записи
+
+// буфер записи
+String flushBuf = "";
+uint32_t lastFlush = 0;
+File logFile;
 
 // ================= CAN =================
 static const uint32_t ID_ECU_REQ = 0x7E0;
@@ -65,24 +66,20 @@ static const uint32_t ID_ECU_RSP = 0x7E8;
 static const uint32_t ID_LAMPS   = 0x35D;
 static const uint32_t ID_EXTRA   = 0x4A2;
 
-// Периодика (ISO-TP, одиночные кадры, DLC=8):
-static const uint8_t FRM_HANDSHAKE[8] = {0x02,0x10,0x03,0x00,0x00,0x00,0x00,0x00}; // DiagnosticSessionControl, extended
-static const uint8_t FRM_POLL[8]      = {0x02,0x01,0x0D,0x00,0x00,0x00,0x00,0x00}; // ReadDataByPID: скорость (PID 0D)
+static const uint8_t FRM_HANDSHAKE[8] = {0x02,0x10,0x03,0x00,0x00,0x00,0x00,0x00};
+static const uint8_t FRM_POLL[8]      = {0x02,0x01,0x0D,0x00,0x00,0x00,0x00,0x00};
 
 /*  КОМАНДНЫЕ КАДРЫ КНОПОК КРУИЗА (MAIN/SET/UP/DOWN/OFF...)
- *  ------------------------------------------------------------------
- *  Сюда вставь точные байты из своей рабочей 1.6.1 (по образцу DLL).
- *  Сейчас массивы пустые (DLC=0) — кнопки работают только на уровне
+ *  TODO: точные байты из DLL. Пока кнопки работают на уровне
  *  внутреннего состояния и журнала, в шину ничего не уходят.
- *  Когда зальёшь байты — раскомментируй canSend(...) в обработчиках.
  */
-static const uint8_t CMD_MAIN_ON[8]   = {0};   // TODO: байты из DLL
-static const uint8_t CMD_MAIN_OFF[8]  = {0};   // TODO
-static const uint8_t CMD_SET[8]       = {0};   // TODO
-static const uint8_t CMD_SET_SL[8]    = {0};   // TODO
-static const uint8_t CMD_UP[8]        = {0};   // TODO
-static const uint8_t CMD_DOWN[8]      = {0};   // TODO
-static const uint8_t CMD_OFF[8]       = {0};   // TODO
+static const uint8_t CMD_MAIN_ON[8]   = {0};
+static const uint8_t CMD_MAIN_OFF[8]  = {0};
+static const uint8_t CMD_SET[8]       = {0};
+static const uint8_t CMD_SET_SL[8]    = {0};
+static const uint8_t CMD_UP[8]        = {0};
+static const uint8_t CMD_DOWN[8]      = {0};
+static const uint8_t CMD_OFF[8]       = {0};
 
 bool isCruiseId(uint32_t id) {
   return (id == ID_ECU_REQ || id == ID_ECU_RSP || id == ID_LAMPS || id == ID_EXTRA);
@@ -94,19 +91,6 @@ String hex8(uint8_t b) {
   return String(buf);
 }
 
-String jsonEscape(const String& s) {
-  String r = "";
-  for (unsigned int i = 0; i < s.length(); i++) {
-    char c = s[i];
-    if (c == '"')        r += "\\\"";
-    else if (c == '\\')  r += "\\\\";
-    else if (c == '\n')  r += "\\n";
-    else if (c == '\r')  r += "\\r";
-    else r += c;
-  }
-  return r;
-}
-
 // ================= ЖУРНАЛ =================
 void ramLogPush(const String& line) {
   ramLog[ramHead] = line;
@@ -114,17 +98,44 @@ void ramLogPush(const String& line) {
   if (ramCount < RAM_LOG_LINES) ramCount++;
 }
 
+void flushLog() {
+  if (flushBuf.length() == 0) return;
+  if (logFile && logFile) {                 // файл открыт?
+    logFile.print(flushBuf);
+    logFile.flush();
+  }
+  recBytes += flushBuf.length();
+  flushBuf = "";
+  lastFlush = millis();
+}
+
+void logStartRecording() {
+  if (!LittleFS.exists(LOG_PATH)) {
+    File f = LittleFS.open(LOG_PATH, "w");
+    if (f) f.close();
+  }
+  logFile = LittleFS.open(LOG_PATH, "a");
+  recBytes = 0;
+  flushBuf = "";
+  st.recording = (bool)logFile;
+  if (!st.recording) st.lastErr = "Не открыть файл журнала";
+}
+
+void logStopRecording() {
+  flushLog();
+  if (logFile) logFile.close();
+  st.recording = false;
+}
+
 void fileLogAppend(const String& line) {
-  File f = LittleFS.open(LOG_PATH, "a");
-  if (!f) return;
-  f.println(line);
-  f.close();
-  if (st.recording) {
-    recBytes += line.length() + 1;
-    if (recBytes > LOG_MAX_BYTES) {
-      st.recording = false;
-      st.lastErr = "Журнал заполнен (" + String(LOG_MAX_BYTES/1024) + " КБ), запись остановлена";
-    }
+  if (!st.recording) return;
+  flushBuf += line;
+  flushBuf += "\n";
+  if (flushBuf.length() >= FLUSH_SIZE || millis() - lastFlush >= FLUSH_INTERVAL)
+    flushLog();
+  if (recBytes > LOG_MAX_BYTES) {
+    logStopRecording();
+    st.lastErr = "Журнал заполнен (" + String(LOG_MAX_BYTES/1024) + " КБ), запись остановлена";
   }
 }
 
@@ -161,17 +172,17 @@ void canSend(uint32_t id, const uint8_t* d, uint8_t len) {
 void parseUds(const uint8_t* d, uint8_t len) {
   if (len < 2) return;
   uint8_t pci = d[0] >> 4;
-  if (pci != 0) return;                 // разбираем одиночные кадры (SF)
-  uint8_t n = d[0] & 0x0F;              // длина данных
+  if (pci != 0) return;                 // одиночные кадры (SF)
+  uint8_t n = d[0] & 0x0F;
   const uint8_t* p = d + 1;
-  if (n >= 2 && p[0] == 0x50) {         // положительный ответ на 10 xx
+  if (n >= 2 && p[0] == 0x50) {
     st.sessionOpen = true;
     st.e2c = "50";
     st.e2d = hex8(p[1]);
     st.fsm = 1;
-  } else if (n >= 3 && p[0] == 0x41 && p[1] == 0x0D) {  // ответ на 01 0D
+  } else if (n >= 3 && p[0] == 0x41 && p[1] == 0x0D) {
     st.speed = p[2];
-  } else if (n >= 3 && p[0] == 0x7F) {  // негативный ответ
+  } else if (n >= 3 && p[0] == 0x7F) {
     st.e2c = "7F";
     st.e2d = hex8(p[1]);
     st.lastErr = "UDS NRC 0x" + hex8(p[2]) + " (сервис 0x" + hex8(p[1]) + ")";
@@ -179,18 +190,17 @@ void parseUds(const uint8_t* d, uint8_t len) {
 }
 
 void rxProcess(const twai_message_t& rx) {
-  // в журнал: RX — только при записи (и с учётом режима), TX — всегда
   if (st.recording && (st.modeFull || isCruiseId(rx.identifier)))
     logFrame("RX", rx.identifier, rx.data, rx.data_length_code);
 
-  const uint8_t* d = rx.data;           // const-корректность (1.6.2)
+  const uint8_t* d = rx.data;
 
   if (rx.identifier == ID_ECU_RSP)
     parseUds(d, rx.data_length_code);
 
   if (rx.identifier == ID_LAMPS && rx.data_length_code >= 7) {
     st.e2d = hex8(rx.data[0]);
-    st.ad8 = "0x" + hex8(rx.data[6]);   // счётчик живости, подтверждён логом
+    st.ad8 = "0x" + hex8(rx.data[6]);
   }
 }
 
@@ -208,6 +218,21 @@ void txPeriodic() {
 }
 
 // ================= ВЕБ =================
+String jsonEscape(const String& s) {
+  String o;
+  o.reserve(s.length() + 8);
+  for (unsigned int i = 0; i < s.length(); i++) {
+    char c = s.charAt(i);
+    if      (c == '"')  o += "\\\"";
+    else if (c == '\\') o += "\\\\";
+    else if (c == '\n') o += "\\n";
+    else if (c == '\r') o += "\\r";
+    else if (c == '/')  o += "\\/";
+    else                o += c;
+  }
+  return o;
+}
+
 const char PAGE[] PROGMEM = R"HTML(
 <!DOCTYPE html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -222,7 +247,7 @@ b{color:#fff}
 .grid{display:grid;grid-template-columns:1fr 1fr 1fr 1fr;gap:8px}
 button{background:#37424c;color:#eee;border:0;border-radius:8px;padding:14px 4px;font-size:14px;font-weight:bold}
 button.act{border:2px solid #4a9eff;background:#37424c}
-#log{background:#000;color:#4a4;color:lime;font-family:monospace;font-size:12px;
+#log{background:#000;color:lime;font-family:monospace;font-size:12px;
 height:280px;overflow-y:auto;padding:8px;white-space:pre-wrap;border-radius:6px}
 .err{color:#ff5555;font-weight:bold;min-height:18px}
 a{color:#6cf}
@@ -246,6 +271,7 @@ a{color:#6cf}
 </div></div>
 <div class="card"><div class="grid">
  <button onclick="rec('start')">СТАРТ ЗАПИСИ</button>
+ <button onclick="rec('stop')">СТОП</button>
  <button id="mFull" onclick="rec('full')">ПОЛНЫЙ ДАМП</button>
  <button id="mCr" onclick="rec('cruise')">ТОЛЬКО КРУИЗ</button>
  <button onclick="rec('clear')">ОЧИСТИТЬ</button>
@@ -295,16 +321,16 @@ void buildApi(String& out) {
   out += "\"sl\":" + String(st.lampSl ? 1 : 0) + ",";
   out += "\"spd\":" + String(st.speed) + ",";
   out += "\"set\":" + String(st.setpoint) + ",";
-  out += "\"e2c\":\"" + st.e2c + "\",";
-  out += "\"e2d\":\"" + st.e2d + "\",";
-  out += "\"ad8\":\"" + st.ad8 + "\",";
-  out += "\"idc\":\"" + st.idCmd + "\",";
+  out += "\"e2c\":\"" + jsonEscape(st.e2c) + "\",";
+  out += "\"e2d\":\"" + jsonEscape(st.e2d) + "\",";
+  out += "\"ad8\":\"" + jsonEscape(st.ad8) + "\",";
+  out += "\"idc\":\"" + jsonEscape(st.idCmd) + "\",";
   out += "\"mem\":" + String(total - used) + ",";
   out += "\"memt\":" + String(total) + ",";
   out += "\"rec\":" + String(st.recording ? 1 : 0) + ",";
   out += "\"mode\":" + String(st.modeFull ? 1 : 0) + ",";
   out += "\"err\":\"" + jsonEscape(st.lastErr) + "\",";
-  out += "\"tail\":\"" + jsonEscape(tail) + "\"}";   // экранирование переноса строк
+  out += "\"tail\":\"" + jsonEscape(tail) + "\"}";
 }
 
 void handleRoot() {
@@ -323,7 +349,7 @@ void handleBtn() {
   String b = server.arg("b");
   if (b == "MAIN") {
     st.cruiseMain = !st.cruiseMain;
-    if (st.cruiseMain) { st.fsm = (st.sessionOpen ? 2 : st.fsm); st.lastErr = st.sessionOpen ? "" : "MAIN: нет сеанса с ЭБУ"; }
+    if (st.cruiseMain) { if (st.sessionOpen) st.fsm = 2; else st.lastErr = "MAIN: нет сеанса с ЭБУ"; }
     else { st.setpoint = 0; st.cruiseSl = false; }
     // canSend(ID_ECU_REQ, CMD_MAIN_ON / CMD_MAIN_OFF, 8);  // TODO: байты из DLL
   } else if (b == "SET") {
@@ -354,18 +380,17 @@ void handleBtn() {
 void handleRec() {
   String a = server.arg("act");
   if (a == "start") {
-    if (!LittleFS.exists(LOG_PATH)) LittleFS.open(LOG_PATH, "w").close();
-    st.recording = true;
-    recBytes = 0;
-    logMsg(st.modeFull ? "ЗАПИСЬ СТАРТ | режим: ПОЛНЫЙ ДАМП"
-                       : "ЗАПИСЬ СТАРТ | режим: ТОЛЬКО КРУИЗ");
+    logStartRecording();
+    if (st.recording)
+      logMsg(st.modeFull ? "ЗАПИСЬ СТАРТ | режим: ПОЛНЫЙ ДАМП"
+                         : "ЗАПИСЬ СТАРТ | режим: ТОЛЬКО КРУИЗ");
   } else if (a == "stop") {
-    st.recording = false;
+    logStopRecording();
     logMsg("ЗАПИСЬ СТОП");
   } else if (a == "full")   { st.modeFull = true; }
   else if (a == "cruise")   { st.modeFull = false; }
   else if (a == "clear") {
-    st.recording = false;
+    logStopRecording();
     LittleFS.remove(LOG_PATH);
     ramCount = 0; ramHead = 0;
     logMsg("Журнал очищен");
@@ -375,6 +400,7 @@ void handleRec() {
 }
 
 void handleLogDownload() {
+  logStopRecording();              // не конфликтуем с открытой записью
   if (!LittleFS.exists(LOG_PATH)) {
     server.send(200, "text/plain; charset=utf-8", "журнал пуст");
     return;
@@ -403,15 +429,14 @@ void handleOtaUpload() {
   if (up.status == UPLOAD_FILE_START) {
     otaBusy = true;
     st.lastErr = "OTA: приём прошивки...";
+    logStopRecording();            // журнал закрыт до перепрошивки
     if (!Update.begin(UPDATE_SIZE_UNKNOWN))
       st.lastErr = "OTA: не начать обновление";
-    // Update.setName() отсутствует в ядре 2.0.17 — не используем
   } else if (up.status == UPLOAD_FILE_WRITE) {
     if (Update.write(up.buf, up.currentSize) != up.currentSize)
       st.lastErr = "OTA: ошибка записи";
   } else if (up.status == UPLOAD_FILE_END) {
     if (Update.end(true)) {
-      logMsg("OTA: прошивка " + up.filename + " принята, перезагрузка");
       LittleFS.end();
       delay(300);
       ESP.restart();
@@ -464,5 +489,7 @@ void loop() {
     lastTx = millis();
     txPeriodic();
   }
+  if (st.recording && flushBuf.length() > 0 && millis() - lastFlush >= FLUSH_INTERVAL)
+    flushLog();                    // сброс буфера записи по таймеру
   server.handleClient();
 }
