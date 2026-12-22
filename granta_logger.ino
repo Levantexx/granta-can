@@ -1,15 +1,13 @@
 /*
- *  mmc_core 1.6.3  —  Lada Granta FL, круиз-контроль на ESP32-S3 N16R8
+ *  mmc_core 1.6.4-test  —  Lada Granta FL, круиз-контроль на ESP32-S3 N16R8
  *  ------------------------------------------------------------------
- *  Что изменилось в 1.6.3 относительно 1.6.2-fix:
- *   1. Запись журнала буферизована: файл открывается один раз на время
- *      записи, строки копятся и сбрасываются пачкой (раз в 1с или при
- *      1,5 КБ). Это лечит зависание платы при ПОЛНОМ ДАМПЕ.
- *   2. Добавлена кнопка СТОП рядом со СТАРТ ЗАПИСИ.
- *   3. Скачивание журнала и OTA сначала корректно закрывают файл записи.
- *   4. AP_SSID = "cangr" (CAN + Granta).
- *   5. Сохранено из 1.6.2: ISO-TP периодика, фильтр 7E0/7E8/35D/4A2,
- *      скачивание файлом, const-правка rxProcess, разбор 50 03 / 41 0D / 7F.
+ *  Что изменилось в 1.6.4-test относительно 1.6.3:
+ *   1. Периодика шлёт ТОЛЬКО рукопожатие 02 10 03 (без соседнего опроса) —
+ *      тест гипотезы: ЭБУ просил темп 40 мс и захлёбывался двумя запросами.
+ *   2. parseUds разбирает Flow Control (31 00 28 = WAIT и т.п.) и выводит
+ *      это в регистры и красную строку.
+ *   3. Из 1.6.3 сохранено: буферизованная запись журнала, кнопка СТОП,
+ *      AP_SSID = "cangr", ISO-TP формат TX, разбор 50 03 / 41 0D / 7F.
 */
 
 #include <Arduino.h>
@@ -20,7 +18,7 @@
 #include <LittleFS.h>
 #include <driver/twai.h>
 
-#define FW_VERSION     "1.6.3"
+#define FW_VERSION     "1.6.4-test"
 #define AP_SSID        "cangr"
 #define CAN_TX_PIN     GPIO_NUM_16
 #define CAN_RX_PIN     GPIO_NUM_17
@@ -51,7 +49,7 @@ struct St {
   String lastErr = "";
 } st;
 
-uint32_t recBytes = 0;       // счётчик записанных байтов (исправление CI)
+uint32_t recBytes = 0;
 String ramLog[RAM_LOG_LINES];
 int ramHead = 0, ramCount = 0;
 
@@ -100,7 +98,7 @@ void ramLogPush(const String& line) {
 
 void flushLog() {
   if (flushBuf.length() == 0) return;
-  if (logFile && logFile) {                 // файл открыт?
+  if (logFile) {
     logFile.print(flushBuf);
     logFile.flush();
   }
@@ -172,7 +170,19 @@ void canSend(uint32_t id, const uint8_t* d, uint8_t len) {
 void parseUds(const uint8_t* d, uint8_t len) {
   if (len < 2) return;
   uint8_t pci = d[0] >> 4;
-  if (pci != 0) return;                 // одиночные кадры (SF)
+  if (pci == 3) {                        // Flow Control от ЭБУ
+    uint8_t fs = d[0] & 0x0F;
+    st.e2c = "FC";
+    st.e2d = hex8(d[1]);
+    if (fs == 1)
+      st.lastErr = "ЭБУ: WAIT (STmin " + String(d[2]) + " мс)";
+    else if (fs == 0)
+      st.lastErr = "ЭБУ: CTS (BS=" + hex8(d[1]) + " STmin " + String(d[2]) + " мс)";
+    else
+      st.lastErr = "ЭБУ: Overflow";
+    return;
+  }
+  if (pci != 0) return;                  // одиночные кадры (SF)
   uint8_t n = d[0] & 0x0F;
   const uint8_t* p = d + 1;
   if (n >= 2 && p[0] == 0x50) {
@@ -211,10 +221,9 @@ void canTask() {
 }
 
 void txPeriodic() {
+  // ТЕСТ: только рукопожатие, без опроса — проверяем реакцию ЭБУ
   canSend(ID_ECU_REQ, FRM_HANDSHAKE, 8);
   st.idCmd = "1003";
-  canSend(ID_ECU_REQ, FRM_POLL, 8);
-  st.idCmd = "010D";
 }
 
 // ================= ВЕБ =================
@@ -400,7 +409,7 @@ void handleRec() {
 }
 
 void handleLogDownload() {
-  logStopRecording();              // не конфликтуем с открытой записью
+  logStopRecording();
   if (!LittleFS.exists(LOG_PATH)) {
     server.send(200, "text/plain; charset=utf-8", "журнал пуст");
     return;
@@ -429,7 +438,7 @@ void handleOtaUpload() {
   if (up.status == UPLOAD_FILE_START) {
     otaBusy = true;
     st.lastErr = "OTA: приём прошивки...";
-    logStopRecording();            // журнал закрыт до перепрошивки
+    logStopRecording();
     if (!Update.begin(UPDATE_SIZE_UNKNOWN))
       st.lastErr = "OTA: не начать обновление";
   } else if (up.status == UPLOAD_FILE_WRITE) {
@@ -490,6 +499,6 @@ void loop() {
     txPeriodic();
   }
   if (st.recording && flushBuf.length() > 0 && millis() - lastFlush >= FLUSH_INTERVAL)
-    flushLog();                    // сброс буфера записи по таймеру
+    flushLog();
   server.handleClient();
 }
