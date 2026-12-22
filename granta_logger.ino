@@ -1,17 +1,21 @@
 /*
- *  mmc_core 1.6.2  —  Lada Granta FL, круиз-контроль на ESP32-S3 N16R8
+ *  mmc_core 1.6.2-fix  —  Lada Granta FL, круиз-контроль на ESP32-S3 N16R8
  *  ----------------------------------------------------------------
- *  Что изменилось в 1.6.2 относительно 1.6.1:
- *   1. Периодические TX-кадры переведены в ISO-TP (заголовок 02):
- *        рукопожатие 02 10 03 00...   вместо  10 03 0D
- *        опрос        02 01 0D 00...   вместо  01 0D 00
- *      (подтверждено живым ЭБУ: без PCI-заголовка он отвечал 7F 0D 11)
- *   2. Круизный фильтр журнала: 7E0, 7E8, 35D, 4A2
- *   3. Скачивание журнала: Content-Disposition + application/octet-stream,
- *      файл скачивается, а не открывается страницей
- *   4. const-корректность rxProcess: const uint8_t* d = rx.data
- *   5. Update.setName() не используется (нет в ядре 2.0.17)
- *   6. Разбор ответов ЭБУ по ISO-TP: 50 03 (сеанс), 41 0D (скорость), 7F (NRC)
+ *  Правки сборки относительно 1.6.2 (исправляют ошибки CI):
+ *   1. Объявлен счётчик recBytes (uint32_t, глобально) — иначе
+ *      'recBytes was not declared' в fileLogAppend().
+ *   2. PAGE объявлен как массив: const char PAGE[] PROGMEM — иначе
+ *      'invalid conversion from const char* to char'.
+ *   3. Хвост журнала и текст ошибки экранируются для JSON
+ *      (переносы строк и кавычки ломали разбор JSON на странице).
+ *
+ *  Содержательные правки 1.6.2 сохранены:
+ *   - периодика ISO-TP: 02 10 03 ... и 02 01 0D ...
+ *   - круизный фильтр журнала: 7E0, 7E8, 35D, 4A2
+ *   - скачивание журнала: Content-Disposition + application/octet-stream
+ *   - const-корректность rxProcess
+ *   - Update.setName() не используется (нет в ядре 2.0.17)
+ *   - разбор ответов ЭБУ: 50 03 (сеанс), 41 0D (скорость), 7F (NRC)
 */
 
 #include <Arduino.h>
@@ -22,7 +26,7 @@
 #include <LittleFS.h>
 #include <driver/twai.h>
 
-#define FW_VERSION     "1.6.2"
+#define FW_VERSION     "1.6.2-fix"
 #define AP_SSID        "sangr"
 #define CAN_TX_PIN     GPIO_NUM_16
 #define CAN_RX_PIN     GPIO_NUM_17
@@ -53,6 +57,7 @@ struct St {
 
 String ramLog[RAM_LOG_LINES];
 int ramHead = 0, ramCount = 0;
+uint32_t recBytes = 0;         // правка CI: объявление счётчика записи
 
 // ================= CAN =================
 static const uint32_t ID_ECU_REQ = 0x7E0;
@@ -87,6 +92,19 @@ String hex8(uint8_t b) {
   char buf[3];
   sprintf(buf, "%02X", b);
   return String(buf);
+}
+
+String jsonEscape(const String& s) {
+  String r = "";
+  for (unsigned int i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (c == '"')        r += "\\\"";
+    else if (c == '\\')  r += "\\\\";
+    else if (c == '\n')  r += "\\n";
+    else if (c == '\r')  r += "\\r";
+    else r += c;
+  }
+  return r;
 }
 
 // ================= ЖУРНАЛ =================
@@ -165,7 +183,7 @@ void rxProcess(const twai_message_t& rx) {
   if (st.recording && (st.modeFull || isCruiseId(rx.identifier)))
     logFrame("RX", rx.identifier, rx.data, rx.data_length_code);
 
-  const uint8_t* d = rx.data;           // <- правка const из 1.6.2
+  const uint8_t* d = rx.data;           // const-корректность (1.6.2)
 
   if (rx.identifier == ID_ECU_RSP)
     parseUds(d, rx.data_length_code);
@@ -190,7 +208,7 @@ void txPeriodic() {
 }
 
 // ================= ВЕБ =================
-const char PAGE PROGMEM = R"HTML(
+const char PAGE[] PROGMEM = R"HTML(
 <!DOCTYPE html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>mmc_core %VER%</title><style>
@@ -285,8 +303,8 @@ void buildApi(String& out) {
   out += "\"memt\":" + String(total) + ",";
   out += "\"rec\":" + String(st.recording ? 1 : 0) + ",";
   out += "\"mode\":" + String(st.modeFull ? 1 : 0) + ",";
-  out += "\"err\":\"" + st.lastErr + "\",";
-  out += "\"tail\":\"" + tail + "\"}";
+  out += "\"err\":\"" + jsonEscape(st.lastErr) + "\",";
+  out += "\"tail\":\"" + jsonEscape(tail) + "\"}";   // экранирование переноса строк
 }
 
 void handleRoot() {
@@ -363,7 +381,7 @@ void handleLogDownload() {
   }
   File f = LittleFS.open(LOG_PATH, "r");
   server.sendHeader("Content-Disposition", "attachment; filename=\"mmc_log.txt\"");
-  server.streamFile(f, "application/octet-stream");   // <- правка скачивания
+  server.streamFile(f, "application/octet-stream");
   f.close();
 }
 
