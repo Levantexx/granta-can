@@ -12,7 +12,7 @@
  *         подтверждения ЭБУ — жёлтый мигает до статуса «активен», «выключен»
  *         или OFF. Тишина ЭБУ 3 с — возврат индикации в «?».
  *
- *  1.7.5: исправлен сдвиг шаблонов TX (+4 -> +6: нагрузка шаблона начинается
+#define FW_VERSION     "1.7.9-nouds"
  *         с 6-го байта записи 14-байтового формата); hs_ctx расширен 0x80 ->
  *         0x90 (запись 14 байт с 0x7A вылезала за границу буфера); харденинг
  *         RX: кадры с DLC=0/8+ и ID вне 0x100..0x7FF отбрасываются, 30
@@ -24,6 +24,12 @@
  *  1.7.7/1.7.8: починена компиляция (счётчики объявлены; признак error-passive
  *         вычисляется из счётчиков ошибок twai_status_info_t — поля
  *         error_passive в структуре нет).
+ *  1.7.9 (УДС ВЫРЕЗАН): убраны (1) keepalive 7E0 02 10 01 из планировщика,
+ *         (2) рукопожатие mmc_handshake_step1, (3) периодический опрос скорости
+ *         01 0D. Кнопка MAIN больше не требует открытого сеанса.
+ *         Осталось: ядро (FSM кнопки, планировщик, круиз-кадр 0x4A2 раз в 3 с),
+ *         кнопки через ядро, веб, журнал, OTA, ПАУЗА, ручной кадр, автотест,
+ *         ручной ОПРОС ЭБУ (по кнопке) и разбор ответов — для диагностики.
  *
  *  Роли:
  *   - ЯДРО (разделы ЯДРО-0..ЯДРО-11): логика DLL один в один — шаблоны кадров
@@ -57,7 +63,7 @@
 #include <LittleFS.h>
 #include <driver/twai.h>
 
-#define FW_VERSION     "1.7.8-core"
+#define FW_VERSION     "1.7.8-at3"
 #define AP_SSID        "CanGR"
 #define AP_PASS        "granta2026"
 #define CAN_TX_PIN     GPIO_NUM_16
@@ -326,7 +332,6 @@ static void mmc_fsm_run(uint32_t arg) {
 }
 
 // --- ЯДРО-8: планировщик (порт FUN_text_100077d0, ARM, старт 0x100077DC) ---
-static uint32_t mmc_sched_last_keepalive;
 static uint32_t mmc_sched_last_token;
 static uint32_t mmc_c74_stamp;         // транспортная страховка скетча (см. ниже)
 
@@ -355,15 +360,7 @@ static void mmc_scheduler_step(void) {
     // (в DLL роль страховки играет вотчдог №2; логика не изменена)
     if (mmc_c74 != 0 && now - mmc_c74_stamp > MMC_WD_LIMIT_MS) mmc_c74 = 0;
 
-    // keepalive: интервал G.aa8; пока кадр не подтверждён (c74) — не дублируем
-    if (now - mmc_sched_last_keepalive >= G.aa8) {
-        mmc_sched_last_keepalive = now;
-        if (mmc_c74 == 0) {
-            mmc_tx(MMC_CAN_ID_CMD, MMC_TPL_HANDSHAKE1 + 6, 8);
-            mmc_c74 = 0x10;              // маркер «шаг 1 отправлен» (0x10026C14+0x7A)
-            mmc_c74_stamp = now;
-        }
-    }
+    // [1.7.9] UDS-keepalive (02 10 01) вырезан: без сеанса 7E0 не отправляем.
     // токен-конвейер: интервал G.aac, круиз-кадр 0x4A2
     if (now - mmc_sched_last_token >= G.aac) {
         mmc_sched_last_token = now;
@@ -405,19 +402,7 @@ static void mmc_rx_dispatch(void) {
     }
 }
 
-// --- ЯДРО-10: рукопожатие (порт FUN_text_10004470, шаг 1) ---
-static uint8_t hs_ctx[0x90];           // контекст 0x10026C14: +0x6C буфер кадра
-                                       // (0x6C+0x0E+14 = 0x90, потому буфер расширен)
-
-static void mmc_handshake_step1(void) {
-    if (G.dcc == 0) return;            // гейт dcc
-    if (mmc_c74 != 0) return;          // гейт c74
-    memcpy(hs_ctx + 0x6C + 0x0E, MMC_TPL_HANDSHAKE1, MMC_REC_LEN);
-    mmc_tx(MMC_CAN_ID_CMD, hs_ctx + 0x6C + 0x0E + 6, 8);
-    mmc_c74 = 0x10;
-    mmc_c74_stamp = mmc_millis();
-}
-
+// --- ЯДРО-10: рукопожатие ВЫРЕЗАНО (1.7.9, без UDS) ---
 // --- ЯДРО-11: главный цикл ядра ---
 static void mmc_core_init(void) {
     memset(&G, 0, sizeof(G));
@@ -438,7 +423,6 @@ static void mmc_core_init(void) {
 static void mmc_core_tick(void) {
     mmc_rx_dispatch();
     mmc_scheduler_step();
-    mmc_handshake_step1();
 }
 
 // ###################### КОНЕЦ ЯДРА / СКЕТЧ-ТРАНСПОРТ #####################
@@ -516,15 +500,8 @@ void mmc_post_event(uint32_t arg) {
 }
 
 void mmc_hs_ack(void) {
-    // подтверждение по 7E8: шаг рукопожатия дошёл, канал жив
+    // [1.7.9] UDS-подтверждения не используются: гасим только канал.
     mmc_c74 = 0;
-    if (!st.sessionOpen) {
-        st.sessionOpen = true;
-        if (st.fsm < 1) st.fsm = 1;
-        logMsg("РУКОПОЖАТИЕ ПОДТВЕРЖДЕНО (7E8)");
-    }
-    schedSet(SCH_SESSION, 1);
-    schedSet(SCH_WD1_STAMP, millis());
 }
 
 void mmc_status_update(const uint8_t *data) {
@@ -555,6 +532,110 @@ void mmc_status_update(const uint8_t *data) {
         }
     }
 }
+
+
+// ================= АВТОТЕСТ v2.1: заводской протокол КСУД =================
+// Контрольный кусок (5 с, периодика работает, пауза снята) -> тишина 2 с
+// -> рукопожатие 01 XX 96 69 (X = 00/55/AA) -> cmd 1 (сеанс) -> cmd 2 n=0
+// -> cmd 2 n=1 -> восстановление. Паузой периодики управляет сам тест:
+// снята в контрольном куске и в конце, 45 с на весь остаток теста.
+// Кадры теста идут мимо паузы (canSend напрямую) — как ручной кадр.
+enum AutoTestPhase : uint8_t {
+  AT_IDLE = 0, AT_CTRL, AT_SILENCE, AT_HANDSHAKE,
+  AT_CMD1, AT_CMD2_0, AT_CMD2_1, AT_RESUME
+};
+static AutoTestPhase atPhase = AT_IDLE;
+static uint32_t atT = 0;
+static uint8_t  atHsStep = 0;
+static const uint8_t atHsX[3] = {0x00, 0x55, 0xAA};
+static const uint8_t AT_HS[8]  = {0x01,0x00,0x96,0x69,0x00,0x00,0x00,0x00};
+static const uint8_t AT_C1[8]  = {0x01,0x00,0x02,0x00,0x00,0x00,0x00,0x00};
+static const uint8_t AT_C20[8] = {0x02,0x00,0x00,0x00,0x00,0x00,0x00,0x00};
+static const uint8_t AT_C21[8] = {0x02,0x00,0x01,0x00,0x00,0x00,0x00,0x00};
+static char atStatus[64] = "--";
+
+static void atSet(const char* s) { snprintf(atStatus, sizeof(atStatus), "%s", s); }
+
+static void atSend(const uint8_t* d, const char* tag, uint8_t x) {
+  uint8_t f[8];
+  memcpy(f, d, 8);
+  f[1] = x;                                  // эхо-байт X в байте 1
+  char buf[110];
+  snprintf(buf, sizeof(buf), "АВТОТЕСТ: TX %s X=%02X: %02X %02X %02X %02X %02X %02X %02X %02X",
+           tag, x, f[0],f[1],f[2],f[3],f[4],f[5],f[6],f[7]);
+  logMsg(String(buf));
+  canSend(0x7E0, f, 8);
+}
+
+void autoTestStart() {
+  if (atPhase != AT_IDLE) return;
+  atPhase = AT_CTRL; atHsStep = 0; atT = millis();
+  txPauseUntil = 0;                          // контрольный кусок: периодика ЖИВА
+  atSet("СТАРТ: контрольный кусок 5 с");
+  logMsg("=== АВТОТЕСТ v2.1: СТАРТ (заводской протокол) ===");
+}
+
+void handleAutoTest() {                       // вызывать из loop() каждый цикл
+  if (atPhase == AT_IDLE) return;
+  uint32_t dt = millis() - atT;
+  switch (atPhase) {
+  case AT_CTRL:
+    if (dt >= 5000) {
+      txPauseUntil = millis() + 45000;        // тишина на весь остаток теста
+      atPhase = AT_SILENCE; atT = millis();
+      atSet("ФАЗА: тишина 2 с");
+      logMsg("АВТОТЕСТ: периодика на паузе 45 с, тишина 2 с");
+    }
+    break;
+  case AT_SILENCE:
+    if (dt >= 2000) {
+      char s[48];
+      snprintf(s, sizeof(s), "ФАЗА: рукопожатие X=%02X", atHsX[atHsStep]);
+      atSet(s);
+      atSend(AT_HS, "HANDSHAKE", atHsX[atHsStep]);
+      atPhase = AT_HANDSHAKE; atT = millis();
+    }
+    break;
+  case AT_HANDSHAKE:                          // между вариантами тишина 4 с
+    if (dt >= 4000) {
+      atHsStep++;
+      if (atHsStep < 3) { atPhase = AT_SILENCE; atT = millis(); }
+      else {
+        atSet("ФАЗА: cmd 1 (сеанс)");
+        atSend(AT_C1, "CMD1-SESSION", 0x00);
+        atPhase = AT_CMD1; atT = millis();
+      }
+    }
+    break;
+  case AT_CMD1:
+    if (dt >= 4000) {
+      atSet("ФАЗА: cmd 2 n=0");
+      atSend(AT_C20, "CMD2-n0", 0x00);
+      atPhase = AT_CMD2_0; atT = millis();
+    }
+    break;
+  case AT_CMD2_0:
+    if (dt >= 4000) {
+      atSet("ФАЗА: cmd 2 n=1");
+      atSend(AT_C21, "CMD2-n1", 0x00);
+      atPhase = AT_CMD2_1; atT = millis();
+    }
+    break;
+  case AT_CMD2_1:
+    if (dt >= 4000) { atPhase = AT_RESUME; atT = millis(); }
+    break;
+  case AT_RESUME:
+    txPauseUntil = 0;                         // пауза снята, всё как было
+    atPhase = AT_IDLE;
+    atSet("ЗАВЕРШЁН");
+    logMsg("=== АВТОТЕСТ: КОНЕЦ — можно скачивать лог ===");
+    break;
+  default:
+    atPhase = AT_IDLE;
+    break;
+  }
+}
+// ================= КОНЕЦ АВТОТЕСТА =================
 
 // ================= РАЗБОР UDS (скетч) =================
 void parseUds(const uint8_t* d, uint8_t len) {
@@ -824,6 +905,7 @@ a{color:#6cf}
  <div>Память журнала: свободно <b id="mem">?</b> КБ из <b id="memt">?</b> КБ</div>
  <div>Запись: <b id="rec">ВЫКЛ</b> | режим: <b id="mode">ПОЛНЫЙ ДАМП</b></div>
  <div>RX: валидных <b id="rxv">0</b> | мусорных <b id="rxg">0</b> | рестартов <b id="rxr">0</b></div>
+ <div>Автотест: <b id="at">--</b></div>
  <div class="err" id="err"></div>
 </div>
 <div class="card">
@@ -843,6 +925,7 @@ a{color:#6cf}
  <div class="grid">
   <button onclick="b('MAIN')">MAIN</button><button onclick="b('POLL')">ОПРОС ЭБУ</button>
   <button onclick="b('PAUSE')">ПАУЗА 20С</button>
+  <button onclick="b('AT')">ТЕСТ АВТО</button>
   <button onclick="tx()">СВОЙ КАДР: ОТПРАВИТЬ</button>
  </div>
  <div style="margin-top:8px">ID <input id="idin" placeholder="7E0">
@@ -903,6 +986,7 @@ function refresh(j){
  document.getElementById('rxr').textContent=j.rxr;
  document.getElementById('rec').textContent=j.rec?'ЗАПИСЬ':'ВЫКЛ';
  document.getElementById('mode').textContent=j.mode?'ПОЛНЫЙ ДАМП':'ТОЛЬКО КРУИЗ';
+ document.getElementById('at').textContent=j.at;
  document.getElementById('err').textContent=j.err;
  document.getElementById('log').textContent=j.tail;
  document.getElementById('mFull').className=j.mode?'act':'';
@@ -949,6 +1033,7 @@ void buildApi(String& out) {
   out += "\"rxv\":" + String(rxValidTotal) + ",";
   out += "\"rxg\":" + String(rxGarbageTotal) + ",";
   out += "\"rxr\":" + String(rxRestartCount) + ",";
+  out += "\"at\":\"" + jsonEscape(String(atStatus)) + "\",";
   out += "\"err\":\"" + jsonEscape(st.lastErr) + "\",";
   out += "\"tail\":\"" + jsonEscape(tail) + "\"}";
 }
@@ -984,7 +1069,7 @@ void handleBtn() {
   if (b == "MAIN") {
     st.cruiseMain = !st.cruiseMain;
     if (st.cruiseMain) {
-      if (st.sessionOpen) st.fsm = 2; else st.lastErr = "MAIN: нет сеанса с ЭБУ";
+      st.fsm = 2;                    // [1.7.9] MAIN работает без сеанса
       ; // лампы только от статуса ЭБУ (0x42) — локально не зажигаем
     } else { st.setpoint = 0; st.cruiseSl = false; }
     G.ada = 0;                       // короткое нажатие, без удержания
@@ -1051,7 +1136,7 @@ void handleBtn() {
   } else if (b == "PAUSE") {
     txPauseUntil = millis() + 20000;
     logMsg("ПЕРИОДИКА НА ПАУЗЕ 20 с — шлём только вручную");
-  }
+  } else if (b == "AT") { autoTestStart(); }
   String j; buildApi(j);
   server.send(200, "application/json; charset=utf-8", j);
 }
@@ -1203,7 +1288,8 @@ void setup() {
 
 void loop() {
   canTask();                         // шина -> журнал/разбор/очередь ядра
-  mmc_core_tick();                   // ядро: RX-диспетчер, планировщик, рукопожатие
+  mmc_core_tick();                   // ядро: RX-диспетчер + планировщик
+  handleAutoTest();                  // автотест: фазы по таймеру
   canWatchdog();                     // вотчдог шины: bus-off/мусор/error-passive
 
   // FSM кнопки: событие из очереди ИЛИ такт авто-повтора при удержании
@@ -1225,13 +1311,8 @@ void loop() {
     if (!pausedNow()) canSend(ID_ECU_REQ, FRM_POLL, 8);
   }
 
-  // Опрос скорости 01 0D: один запрос -> ждём ответ -> тишина -> пауза -> повтор
-  if (txState == TX_IDLE && !pausedNow() && (int32_t)(millis() - txNextAt) >= 0) {
-    canSend(ID_ECU_REQ, FRM_POLL, 8);
-    st.idCmd = "010D";
-    txState = TX_AWAIT;
-    txDeadline = millis() + RESP_TIMEOUT;
-  }
+  // [1.7.9] Периодический опрос скорости 01 0D удалён (без UDS).
+  // Скорость теперь обновляется только по кнопке ОПРОС ЭБУ (вручную).
   if (txState == TX_AWAIT && (int32_t)(millis() - txDeadline) >= 0) {
     txState = TX_IDLE;
     txNextAt = millis() + RETRY_PAUSE;
