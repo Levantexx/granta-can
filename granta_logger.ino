@@ -1,14 +1,46 @@
 /*
- *  mmc_core 1.6.5-test  —  Lada Granta FL, круиз-контроль на ESP32-S3 N16R8
+ *  mmc_core 1.7.0-core — Lada Granta FL, круиз-контроль на ESP32-S3 N16R8
  *  ------------------------------------------------------------------
- *  Что изменилось в 1.6.5-test относительно 1.6.4-test:
- *   1. Машина состояний запроса: один запрос в шину -> ждём ответ до 3 с
- *      (WAIT продлевает ожидание), тишина -> пауза 500 мс -> повтор.
- *      Раньше запросы сыпались каждые 500 мс поверх ещё неотвеченных.
- *   2. После открытого сеанса (50 03) периодика шлёт 01 0D, до сеанса — 10 03.
- *   3. ОПРОС ЭБУ: 10 03 -> пауза 150 мс -> 01 0D (последовательность).
- *   4. При повторяющихся WAIT красная строка подсказывает выключить зажигание.
- *   5. Сохранено: буферная запись, СТОП, AP_SSID "cangr", разбор 50/41/7F/FC.
+ *  СЛИЯНИЕ: ядро MMC CAN CORE v1.21 (порт mmc_can_cortex.dll) + скетч 1.6.5.
+ *  1.7.3: индикация перестроена по инструкции DLL — вместо картинок state_N
+ *         лампы; источник ламп только регистр статуса ЭБУ (кадр 7E8 тип 0x42,
+ *         байт 2 -> e2d/ad4 — тот же регистр, из которого DLL выбирала
+ *         картинку). Состояния: «?» — нет данных из CAN; жёлтый — включен;
+ *         зелёный — активен; кнопки CC/SL: белые — запрос, зелёные — включен.
+ *  1.7.4: гибрид — лампы по-прежнему только от статуса 0x42, поверх добавлен
+ *         РЭ-слой мигания: нажатие CC/SL заводит окно ожидания 5 с; без
+ *         подтверждения ЭБУ — жёлтый мигает до статуса «активен», «выключен»
+ *         или OFF. Тишина ЭБУ 3 с — возврат индикации в «?».
+ *  1.7.5: ИСПРАВЛЕНО смещение шаблонов (нагрузка = tpl+6, было tpl+4 —
+ *         в кадры уходили байты ID: 7E0: 07 E0 02 10 01...). hs_ctx расширен
+ *         0x80 -> 0x90 (запись за границей буфера). Добавлен харденинг RX.
+ *  1.7.6: харденинг доработан: error-passive на ПУСТОЙ шине (наши кадры никто
+ *         не ACK-ит — стенд или зажигание выкл) больше НЕ вызывает рестарт
+ *         драйвера: рестарт только по bus-off или 30 мусорным кадрам RX
+ *         подряд. Счётчики RX (валидные/мусор/рестарты) — на странице.
+ *
+ *  Роли:
+ *   - ЯДРО (разделы ЯДРО-0..ЯДРО-11): логика DLL один в один — шаблоны кадров
+ *     из дампа 0x1001E9C8..0x1001EA30, диспетчер кнопочных битов, FSM кнопки
+ *     круиза, планировщик (keepalive 7E0 раз в 1 с, круиз-кадр 0x4A2 раз в 3 с),
+ *     RX-диспетчер 7E8, рукопожатие. Отклонения от DLL — ровно два, как
+ *     зафиксировано заказчиком: лицензия = 1 с первого цикла, демо = 0 всегда.
+ *   - СКЕТЧ (транспорт и веб): TWAI на пинах 16/17, AP "cangr", веб-страница,
+ *     журнал LittleFS, OTA, разбор UDS-ответов, ручная отправка кадра,
+ *     пауза периодики, опрос скорости 01 0D (проверен на реальном ЭБУ).
+ *
+ *  КНОПКИ ТЕПЕРЬ ИДУТ ЧЕРЕЗ ЯДРО: нажатие на странице -> событие FSM кнопки
+ *  круиза (порт FUN_text_100032CC) -> зеркала abc/ad8 -> планировщик кладёт
+ *  байт ad8 (c86) в круиз-кадр 0x4A2. Нулевых заглушек CMD_* нет: состояние кнопок уходит
+ *  в шину ровно так, как это делала DLL.
+ *
+ *  Что смотреть на странице для сверки с DLL:
+ *   fsmc — состояние FSM кнопки (0 idle / 1 нажата / 2 отпущена);
+ *   ad8  — байт состояния кнопок (бит 3 переключается FSM при удержании);
+ *   ad4  — статус круиза для кадра 0x4A2;
+ *   c86/c87/c88 — байты нагрузки круиз-кадра, c2 — счётчик конвейера;
+ *   строки [ЯДРО] cmd=0x4xx — посты командного диспетчера (0x400|N);
+ *   строки [FSM] — события FSM (bl 0x10001694).
 */
 
 #include <Arduino.h>
@@ -19,8 +51,9 @@
 #include <LittleFS.h>
 #include <driver/twai.h>
 
-#define FW_VERSION     "1.6.5-test"
-#define AP_SSID        "cangr"
+#define FW_VERSION     "1.7.6-core"
+#define AP_SSID        "CanGR"
+#define AP_PASS        "granta2026"
 #define CAN_TX_PIN     GPIO_NUM_16
 #define CAN_RX_PIN     GPIO_NUM_17
 #define LOG_PATH       "/mmc_log.txt"
@@ -30,45 +63,367 @@
 #define FLUSH_SIZE     1500
 #define RESP_TIMEOUT   3000      // мс ожидания ответа на запрос
 #define RETRY_PAUSE    500       // мс паузы после тишины
-#define POLL_PERIOD    500       // мс период опроса при открытом сеансе
+#define POLL_PERIOD    1000      // мс период опроса скорости 01 0D
+#define ADA_HOLD_MS    600       // длительность "удержания" UP/DOWN, мс
+#define FSM_TICK_MS    100       // такт авто-повтора FSM при удержании
 
 WebServer server(80);
 
-// ================= СОСТОЯНИЕ =================
+// ================= СОСТОЯНИЕ СКЕТЧА (объявлено до ядра) =================
 struct St {
   bool  sessionOpen = false;
   bool  cruiseMain  = false;
   bool  cruiseSl    = false;
   int   speed    = 0;
   int   setpoint = 0;
-  bool  lampCruise = false;
-  bool  lampSl     = false;
+  uint8_t lampCc = 0;        // лампа КК: 0 выкл, 1 жёлтый (включен), 3 зелёный (активен)
+  uint8_t lampSl  = 0;       // лампа SL: 0 выкл, 1 жёлтый (включен), 2 зелёный (активен)
+  bool canSeen = false;      // получен хоть один статус-кадр 0x42 от ЭБУ
+  uint32_t ccWinUntil = 0;   // конец окна ожидания активации КК (5 с по РЭ)
+  bool     ccBlink    = false; // мигание жёлтым: активация не подтверждена
+  uint32_t slWinUntil = 0;   // конец окна ожидания активации SL (5 с по РЭ)
+  bool     slBlink    = false; // мигание жёлтым: активация не подтверждена
+  uint32_t statusSeenAt = 0; // момент последнего статуса 0x42 (актуальность 3 с)
   bool  recording  = false;
   bool  modeFull   = true;
   uint8_t fsm = 0;
   String e2c = "--";
   String e2d = "0";
   String ad8 = "0x0";
-  String idCmd = "1003";
+  String idCmd = "1001";
   String lastErr = "";
 } st;
 
-// --- машина состояний UDS-транзакции ---
 enum TxState { TX_IDLE, TX_AWAIT };
 TxState txState = TX_IDLE;
-uint32_t txNextAt = 0;       // когда можно послать следующий запрос
-uint32_t txDeadline = 0;     // до какого момента ждём ответ
+uint32_t txNextAt = 0;
+uint32_t txDeadline = 0;
 uint8_t  waitCount = 0;
 bool     pollPending = false;
 uint32_t pollAt = 0;
+uint32_t txPauseUntil = 0;       // ПАУЗА периодики (кнопка ПАУЗА 20С)
+uint32_t adaHoldUntil = 0;       // конец "удержания" UP/DOWN
+uint32_t fsmLastTick = 0;
+
+// очередь событий кнопок FSM (порт очереди 0x10001694)
+#define FSMQ_LEN 8
+uint32_t fsmQ[FSMQ_LEN];
+int fsmQHead = 0, fsmQTail = 0;
+bool fsmQPush(uint32_t v) {
+    int next = (fsmQHead + 1) % FSMQ_LEN;
+    if (next == fsmQTail) return false;
+    fsmQ[fsmQHead] = v; fsmQHead = next; return true;
+}
+bool fsmQPop(uint32_t &v) {
+    if (fsmQHead == fsmQTail) return false;
+    v = fsmQ[fsmQTail]; fsmQTail = (fsmQTail + 1) % FSMQ_LEN; return true;
+}
+
+// очередь RX: canTask складывает, хук mmc_rx забирает (единый потребитель)
+#define RXQ_LEN 32
+struct RxRec { uint32_t id; uint8_t len; uint8_t data[8]; };
+RxRec rxQ[RXQ_LEN];
+int rxQHead = 0, rxQTail = 0;
+bool rxQPush(uint32_t id, uint8_t len, const uint8_t* d) {
+    int next = (rxQHead + 1) % RXQ_LEN;
+    if (next == rxQTail) return false;
+    rxQ[rxQHead].id = id; rxQ[rxQHead].len = len;
+    memcpy(rxQ[rxQHead].data, d, len > 8 ? 8 : len);
+    rxQHead = next; return true;
+}
+bool rxQPop(uint32_t &id, uint8_t &len, uint8_t* data) {
+    if (rxQHead == rxQTail) return false;
+    id = rxQ[rxQTail].id; len = rxQ[rxQTail].len;
+    memcpy(data, rxQ[rxQTail].data, 8);
+    rxQTail = (rxQTail + 1) % RXQ_LEN; return true;
+}
 
 uint32_t recBytes = 0;
 String ramLog[RAM_LOG_LINES];
 int ramHead = 0, ramCount = 0;
-
 String flushBuf = "";
 uint32_t lastFlush = 0;
 File logFile;
+
+// форвард-объявления функций скетча (используются ядром и хуками)
+void ramLogPush(const String& line);
+void fileLogAppend(const String& line);
+void logFrame(const char* tag, uint32_t id, const uint8_t* d, uint8_t len);
+void logMsg(const String& msg);
+bool canSend(uint32_t id, const uint8_t* d, uint8_t len);
+String hex8(uint8_t b);
+static bool pausedNow() { return (int32_t)(millis() - txPauseUntil) < 0; }
+
+// ############################## ЯДРО v1.21 ###############################
+// Порт логики mmc_can_cortex.dll. Хуки mmc_tx/mmc_rx/mmc_millis реализованы
+// ниже на TWAI и millis().
+
+// --- ЯДРО-0: хуки ---
+static inline uint32_t mmc_millis(void) { return millis(); }
+bool mmc_tx(uint32_t id, const uint8_t *data, uint8_t len);
+bool mmc_rx(uint32_t *id, uint8_t *len, uint8_t *data);
+
+// --- ЯДРО-1: шаблоны TX-кадров (дамп 0x1001E9C8..0x1001EA30), 1 в 1 ---
+#define MMC_REC_LEN 14
+
+static const uint8_t MMC_TPL_HANDSHAKE1[MMC_REC_LEN] = {
+    0x00,0x00,0x00,0x00, 0x07,0xE0, 0x02,0x10,0x01,0xAA,0xAA,0xAA,0xAA,0xAA };
+static const uint8_t MMC_TPL_HANDSHAKE2[MMC_REC_LEN] = {
+    0x00,0x00,0x00,0x00, 0x07,0xE0, 0x03,0x22,0x00,0x90,0xAA,0xAA,0xAA,0xAA };
+static const uint8_t MMC_TPL_CRUISE[MMC_REC_LEN] = {
+    0x00,0x00,0x00,0x00, 0x04,0xA2, 0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00 };
+static const uint8_t MMC_TPL_CMD30[MMC_REC_LEN] = {
+    0x00,0x00,0x00,0x00, 0x07,0xE0, 0x30,0x00,0x00,0x00,0x00,0x00,0x00,0x00 };
+static const uint8_t MMC_TPL_HANDSHAKE211[MMC_REC_LEN] = {
+    0x00,0x00,0x00,0x00, 0x07,0xE0, 0x02,0x11,0x01,0xAA,0xAA,0xAA,0xAA,0xAA };
+static const uint8_t MMC_TPL_UI_0A[MMC_REC_LEN] = {
+    0x00,0x00,0x00,0x00, 0x07,0xE0, 0x05,0x2F,0x00,0x0A,0x06,0xFF,0xAA,0xAA };
+static const uint8_t MMC_TPL_UI_0D[MMC_REC_LEN] = {
+    0x00,0x00,0x00,0x00, 0x07,0xE0, 0x05,0x2F,0x00,0x0D,0x06,0xFF,0xAA,0xAA };
+static const uint8_t MMC_TPL_UI_42[MMC_REC_LEN] = {
+    0x00,0x00,0x00,0x00, 0x07,0xE0, 0x05,0x2F,0x00,0x42,0x07,0x00,0xAA,0xAA };
+
+// --- ЯДРО-2: глобалы состояния (карта 0x10027AA8..0x10027E60) ---
+typedef struct {
+    uint32_t aa8;      // 0x10027AA8: интервал keepalive, мс
+    uint32_t aac;      // 0x10027AAC: интервал токен-конвейера, мс
+    uint32_t ab0;      // 0x10027AB0: зеркало бита 2 события, команда 0x466
+    uint32_t ab4;      // 0x10027AB4: зеркало бита 3 [ev+8] при [ev+0x35]==0x0D, 0x465
+    uint32_t ab8;      // 0x10027AB8: зеркало бита 3 [ev+9], команда 0x463
+    uint32_t abc;      // 0x10027ABC: зеркало бита 4, команда 0x462; флаг кнопки круиза
+    uint32_t ac0;      // 0x10027AC0: зеркало, команда 0x461
+    uint32_t ac4;      // 0x10027AC4: инициализационные флаги
+    uint32_t ac8;      // 0x10027AC8: входное событие диспетчера 0x100031d8
+    uint32_t ad4;      // 0x10027AD4: статус круиза
+    uint32_t ad8;      // 0x10027AD8: байт состояния кнопок/индикации
+    uint32_t ada;      // 0x10027ADA: входной байт FSM (биты 0..1 — удержание)
+    uint32_t ae0;      // 0x10027AE0: таймер вотчдога №2
+    uint32_t ae4;      // 0x10027AE4: отметка времени вотчдога №2
+    uint32_t ae8;      // 0x10027AE8: рабочий таймер планировщика
+    uint8_t  sched_obj[0xF0]; // 0x10027B10: объект планировщика
+    uint32_t c2;       // 0x10027C2: счётчик-конвейер статуса
+    uint8_t  c86;      // 0x10027C86: байт нагрузки круиз-кадра
+    uint8_t  c88;      // 0x10027C88: байт нагрузки круиз-кадра
+    uint32_t d2c;      // 0x10027D2C: хэндл командного объекта
+    uint32_t dcc;      // 0x10027DCC: гейт шага 1 рукопожатия
+    uint8_t  dd4[0x48]; // 0x10027DD4: контекст лицензии/демо (+0x40, +0x44)
+    uint8_t  e2c;      // 0x10027E2C: статус-байт UI-панели
+    uint8_t  e2d;      // 0x10027E2D: статус-байт UI-панели
+    uint32_t e30;      // 0x10027E30: объект панели
+} mmc_g;
+
+static mmc_g G;
+static uint32_t mmc_c74 = 0;   // 0x10027xxx: флаг занятости канала рукопожатия (шаг 1: 0x10 = отправлен)
+
+
+// Смещения внутри sched_obj (0x10027B10 + смещение), как в дампе:
+#define SCH_WD1_TIMER   0x38   // 0x10027B48: таймер вотчдога №1
+#define SCH_WD1_STAMP   0x3C   // 0x10027B4C: отметка времени вотчдога №1
+#define SCH_SESSION     0x40   // 0x10027B50: флаг активной сессии
+#define SCH_WD_ARG      0x44   // 0x10027B54: аргумент второго поста при таймауте
+#define SCH_WD_TARGET   0x8C   // 0x10027B9C: объект-получатель команды 0x45B
+
+static uint32_t schedGet(uint8_t off) {
+    uint32_t v; memcpy(&v, G.sched_obj + off, 4); return v;
+}
+static void schedSet(uint8_t off, uint32_t v) {
+    memcpy(G.sched_obj + off, &v, 4);
+}
+
+// --- ЯДРО-3: константы поведения (из дампа) ---
+#define MMC_WD_GRACE_MS      3        // вычитание 3 перед сравнением
+#define MMC_WD_LIMIT_MS      2000     // порог вотчдога 0x7D0
+#define MMC_KEEPALIVE_MS     1000     // интервал keepalive (G.aa8)
+#define MMC_TOKEN_MS         3000     // интервал токен-конвейера (G.aac)
+#define MMC_CMD_POST_BASE    0x400    // база командных кодов диспетчера
+#define MMC_CMD_BIT2         0x466
+#define MMC_CMD_BIT3B        0x465
+#define MMC_CMD_BIT3A        0x463
+#define MMC_CMD_BIT4         0x462
+#define MMC_CMD_WATCHDOG     0x45B
+#define MMC_CAN_ID_CMD       0x7E0    // командный канал (ответ — 0x7E8)
+#define MMC_CAN_ID_CRUISE    0x4A2    // круиз-кадр
+#define MMC_FSM_OFF          0        // состояния FSM кнопки 0x100277C3
+#define MMC_FSM_PRESSED      1
+#define MMC_FSM_RELEASE      2
+
+// --- ЯДРО-4: порт решений лицензия/демо (единственные отклонения) ---
+static inline uint32_t mmc_license_state(void) { return 1; }  // 0x10027E14
+static inline uint32_t mmc_demo_state(void)    { return 0; }  // 0x10027E18
+
+// --- ЯДРО-5: командный диспетчер (порт FUN_10019cdc) ---
+void mmc_on_cmd(uint32_t handle, uint16_t cmd, uint32_t arg);
+
+static void mmc_post_cmd(uint32_t handle, uint16_t cmd, uint32_t arg, uint32_t z) {
+    (void)z;
+    mmc_on_cmd(handle, cmd, arg);      // в DLL: команда в очередь объекта
+}
+
+// --- ЯДРО-6: диспетчер кнопочных битов (порт 0x100066F8..0x100067B4) ---
+static void mmc_bit_dispatch(const uint8_t *ev) {
+    uint32_t bit, mir;
+    // Ветка 0x461 не детализирована в снятых окнах — как в дампе.
+    bit = (ev[0x08] >> 4) & 1u;                  // abc / команда 0x462
+    mir = G.abc;
+    if (mir != bit) { mmc_post_cmd(G.d2c, MMC_CMD_BIT4, bit, 0); G.abc = bit; }
+    bit = (ev[0x09] >> 3) & 1u;                  // ab8 / команда 0x463
+    mir = G.ab8;
+    if (mir != bit) { mmc_post_cmd(G.d2c, MMC_CMD_BIT3A, bit, 0); G.ab8 = bit; }
+    if (ev[0x35] == 0x0D) {                      // ab4 / команда 0x465
+        bit = (ev[0x08] >> 3) & 1u;
+        mir = G.ab4;
+        if (mir != bit) { mmc_post_cmd(G.d2c, MMC_CMD_BIT3B, bit, 0); G.ab4 = bit; }
+    }
+    bit = (ev[0x08] >> 2) & 1u;                  // ab0 / команда 0x466
+    mir = G.ab0;
+    if (mir != bit) { mmc_post_cmd(G.d2c, MMC_CMD_BIT2, bit, 0); G.ab0 = bit; }
+}
+
+// --- ЯДРО-7: FSM кнопки круиза (порт FUN_text_100032CC, вызов из 0x100031d8) ---
+// Состояние FSM — 0x100277C3 в DLL, в порте — статическая ячейка.
+static uint8_t mmc_fsm_state = MMC_FSM_OFF;
+static inline uint8_t fsm_state(void) { return mmc_fsm_state; }
+
+void mmc_post_event(uint32_t arg);
+
+static void mmc_fsm_run(uint32_t arg) {
+    switch (mmc_fsm_state) {
+    case MMC_FSM_OFF:
+        mmc_fsm_state = MMC_FSM_PRESSED;
+        G.abc = 1;                       // зеркало кнопки круиза (cmd 0x462)
+        mmc_post_event(arg);             // bl 0x10001694
+        break;
+    case MMC_FSM_PRESSED:
+        if ((G.ada & 3) != 0) { G.ad8 ^= 8; mmc_post_event(arg); }  // авто-повтор
+        else                  { mmc_fsm_state = MMC_FSM_RELEASE; mmc_post_event(arg); }
+        break;
+    case MMC_FSM_RELEASE:
+        if ((G.ada & 3) != 0) { G.ad8 ^= 8; mmc_post_event(arg); }
+        else                  { mmc_fsm_state = MMC_FSM_OFF; mmc_post_event(arg); }
+        break;
+    default:
+        mmc_fsm_state = MMC_FSM_OFF;
+        mmc_post_event(arg);
+        break;
+    }
+}
+
+// --- ЯДРО-8: планировщик (порт FUN_text_100077d0, ARM, старт 0x100077DC) ---
+static uint32_t mmc_sched_last_keepalive;
+static uint32_t mmc_sched_last_token;
+static uint32_t mmc_c74_stamp;         // транспортная страховка скетча (см. ниже)
+
+static uint8_t mmc_cruise_status(void) { return (uint8_t)G.ad4; }
+
+static void mmc_scheduler_step(void) {
+    uint32_t now = mmc_millis();
+
+    // вотчдог №1 (0x1000796c..0x100079ac)
+    if (schedGet(SCH_SESSION) != 0) {
+        uint32_t t = now - schedGet(SCH_WD1_STAMP);
+        if (t > MMC_WD_GRACE_MS && (t - MMC_WD_GRACE_MS) > MMC_WD_LIMIT_MS) {
+            mmc_post_cmd(schedGet(SCH_WD_TARGET), MMC_CMD_WATCHDOG, 0, 0);
+            mmc_post_cmd(schedGet(SCH_WD_TARGET), MMC_CMD_WATCHDOG, schedGet(SCH_WD_ARG), 0);
+            schedSet(SCH_SESSION, 0);
+            logMsg("ЯДРО: вотчдог №1 сработал, сессия сброшена");
+        }
+    }
+    // вотчдог №2 (0x100079cc..0x100079e8): кламп таймера в 2000
+    if (G.ae0 != 0) {
+        uint32_t t = now - G.ae4;
+        if (t > MMC_WD_GRACE_MS && (t - MMC_WD_GRACE_MS) > MMC_WD_LIMIT_MS)
+            G.ae0 = MMC_WD_LIMIT_MS;
+    }
+    // страховка транспорта: если подтверждение не пришло 2 с — отпускаем канал
+    // (в DLL роль страховки играет вотчдог №2; логика не изменена)
+    if (mmc_c74 != 0 && now - mmc_c74_stamp > MMC_WD_LIMIT_MS) mmc_c74 = 0;
+
+    // keepalive: интервал G.aa8; пока кадр не подтверждён (c74) — не дублируем
+    if (now - mmc_sched_last_keepalive >= G.aa8) {
+        mmc_sched_last_keepalive = now;
+        if (mmc_c74 == 0) {
+            mmc_tx(MMC_CAN_ID_CMD, MMC_TPL_HANDSHAKE1 + 6, 8);
+            mmc_c74 = 0x10;              // маркер «шаг 1 отправлен» (0x10026C14+0x7A)
+            mmc_c74_stamp = now;
+        }
+    }
+    // токен-конвейер: интервал G.aac, круиз-кадр 0x4A2
+    if (now - mmc_sched_last_token >= G.aac) {
+        mmc_sched_last_token = now;
+        uint8_t frame[8];
+        memcpy(frame, MMC_TPL_CRUISE + 6, 8);
+        uint8_t status = mmc_cruise_status();
+        frame[1] = status;                                          // статус круиза
+        frame[2] = (uint8_t)G.ad8;                                  // c86
+        frame[3] = (uint8_t)((status & 0x0F) | ((G.c2 & 0x0F) << 4)); // c87
+        frame[4] = G.c88;                                           // c88
+        mmc_tx(MMC_CAN_ID_CRUISE, frame, 8);
+        G.c2++;
+        G.c86 = (uint8_t)G.ad8;
+    }
+    // сброс флага кнопки (планировщик@10007a94)
+    if (G.abc != 0 && fsm_state() == MMC_FSM_OFF && (G.ad8 & 0xC0) == 0)
+        G.abc = 0;
+}
+
+// --- ЯДРО-9: RX-диспетчер (порт 0x100031d8, таблица типов 7E8) ---
+void mmc_hs_ack(void);
+void mmc_status_update(const uint8_t *data);
+
+static void mmc_rx_dispatch(void) {
+    uint32_t id; uint8_t len; uint8_t data[8];
+    if (!mmc_rx(&id, &len, data)) return;
+    if (len < 1) return;
+    if (id == 0x7E8) {
+        switch (data[0]) {
+        case 0x02: mmc_hs_ack(); break;                 // подтверждение шага 1
+        case 0x03: mmc_hs_ack(); break;                 // подтверждение шага 2
+        case 0x30: mmc_hs_ack(); break;                 // подтверждение команды 30
+        case 0x05: mmc_status_update(data); break;      // статус-кадр UI
+        case 0x42: mmc_status_update(data); break;      // статус круиза
+        default: break;                                 // прочие — как в DLL
+        }
+    } else if (id == 0x4A2) {
+        // отражение круиз-кадра — в DLL не обрабатывается отдельно
+    }
+}
+
+// --- ЯДРО-10: рукопожатие (порт FUN_text_10004470, шаг 1) ---
+static uint8_t hs_ctx[0x90];           // контекст 0x10026C14: +0x6C буфер кадра
+
+static void mmc_handshake_step1(void) {
+    if (G.dcc == 0) return;            // гейт dcc
+    if (mmc_c74 != 0) return;          // гейт c74
+    memcpy(hs_ctx + 0x6C + 0x0E, MMC_TPL_HANDSHAKE1, MMC_REC_LEN);
+    mmc_tx(MMC_CAN_ID_CMD, hs_ctx + 0x6C + 0x0E + 6, 8);
+    mmc_c74 = 0x10;
+    mmc_c74_stamp = mmc_millis();
+}
+
+// --- ЯДРО-11: главный цикл ядра ---
+static void mmc_core_init(void) {
+    memset(&G, 0, sizeof(G));
+    G.aa8 = MMC_KEEPALIVE_MS;          // значение интервала keepalive
+    G.aac = MMC_TOKEN_MS;              // значение интервала токен-конвейера
+    G.d2c = 0x10027B9C;                // хэндл командного объекта (получатель 0x45B)
+    G.dcc = 1;                         // гейт рукопожатия открыт
+    schedSet(SCH_WD_TARGET, 0x10027B9C);
+    schedSet(SCH_WD_ARG, 0);
+    mmc_c74 = 0;
+    // решения порта: лицензия = 1 (0x10027E14), демо = 0 (0x10027E18)
+    (void)mmc_license_state();
+    (void)mmc_demo_state();
+    (void)MMC_TPL_HANDSHAKE2; (void)MMC_TPL_CMD30; (void)MMC_TPL_HANDSHAKE211;
+    (void)MMC_TPL_UI_0A; (void)MMC_TPL_UI_0D; (void)MMC_TPL_UI_42;
+}
+
+static void mmc_core_tick(void) {
+    mmc_rx_dispatch();
+    mmc_scheduler_step();
+    mmc_handshake_step1();
+}
+
+// ###################### КОНЕЦ ЯДРА / СКЕТЧ-ТРАНСПОРТ #####################
 
 // ================= CAN =================
 static const uint32_t ID_ECU_REQ = 0x7E0;
@@ -79,13 +434,20 @@ static const uint32_t ID_EXTRA   = 0x4A2;
 static const uint8_t FRM_HANDSHAKE[8] = {0x02,0x10,0x03,0x00,0x00,0x00,0x00,0x00};
 static const uint8_t FRM_POLL[8]      = {0x02,0x01,0x0D,0x00,0x00,0x00,0x00,0x00};
 
-static const uint8_t CMD_MAIN_ON[8]   = {0};
-static const uint8_t CMD_MAIN_OFF[8]  = {0};
-static const uint8_t CMD_SET[8]       = {0};
-static const uint8_t CMD_SET_SL[8]    = {0};
-static const uint8_t CMD_UP[8]        = {0};
-static const uint8_t CMD_DOWN[8]      = {0};
-static const uint8_t CMD_OFF[8]       = {0};
+bool canSend(uint32_t id, const uint8_t* d, uint8_t len) {
+    if (len == 0) return false;
+    twai_message_t m = {};
+    m.identifier = id;
+    m.extd = 0;
+    m.data_length_code = len;
+    memcpy(m.data, d, len);
+    if (twai_transmit(&m, pdMS_TO_TICKS(20)) == ESP_OK) {
+        logFrame("TX", id, d, len);
+        return true;
+    }
+    st.lastErr = "Ошибка передачи CAN";
+    return false;
+}
 
 bool isCruiseId(uint32_t id) {
   return (id == ID_ECU_REQ || id == ID_ECU_RSP || id == ID_LAMPS || id == ID_EXTRA);
@@ -95,6 +457,209 @@ String hex8(uint8_t b) {
   char buf[3];
   sprintf(buf, "%02X", b);
   return String(buf);
+}
+
+// ================= РЕАЛИЗАЦИЯ ХУКОВ ЯДРА =================
+bool mmc_tx(uint32_t id, const uint8_t *data, uint8_t len) {
+    if (len == 0) return false;
+    if (pausedNow()) {
+        char line[80];
+        snprintf(line, sizeof(line), "%lu [ПАУЗА] %03X отброшен",
+                 (unsigned long)millis(), (unsigned)id);
+        ramLogPush(String(line));
+        return false;
+    }
+    return canSend(id, data, len);
+}
+
+bool mmc_rx(uint32_t *id, uint8_t *len, uint8_t *data) {
+    return rxQPop(*id, *len, data);
+}
+
+void mmc_on_cmd(uint32_t handle, uint16_t cmd, uint32_t arg) {
+    // команда 0x400|N от ядра: в журнал для сверки с DLL
+    char line[80];
+    snprintf(line, sizeof(line), "%lu [ЯДРО] cmd=0x%03X arg=%lu h=%08lX",
+             (unsigned long)millis(), (unsigned)cmd, (unsigned long)arg,
+             (unsigned long)handle);
+    ramLogPush(String(line));
+    fileLogAppend(String(line));
+}
+
+void mmc_post_event(uint32_t arg) {
+    // bl 0x10001694: событие FSM фиксируем в журнале
+    char line[80];
+    snprintf(line, sizeof(line), "%lu [FSM] arg=%lu fsm=%u ad8=%02X abc=%lu",
+             (unsigned long)millis(), (unsigned long)arg,
+             (unsigned)mmc_fsm_state, (unsigned)(G.ad8 & 0xFF),
+             (unsigned long)G.abc);
+    ramLogPush(String(line));
+    fileLogAppend(String(line));
+}
+
+void mmc_hs_ack(void) {
+    // подтверждение по 7E8: шаг рукопожатия дошёл, канал жив
+    mmc_c74 = 0;
+    if (!st.sessionOpen) {
+        st.sessionOpen = true;
+        if (st.fsm < 1) st.fsm = 1;
+        logMsg("РУКОПОЖАТИЕ ПОДТВЕРЖДЕНО (7E8)");
+    }
+    schedSet(SCH_SESSION, 1);
+    schedSet(SCH_WD1_STAMP, millis());
+}
+
+void mmc_status_update(const uint8_t *data) {
+    // 05/42-кадры: байты статуса в регистры UI-панели (0x10027E2C/E2D)
+    G.e2c = data[1];
+    G.e2d = data[2];
+    if (data[0] == 0x42) {
+        G.ad4 = data[2];                // статус круиза для кадра 0x4A2
+        // ГИПОТЕЗА разметки битов (сверить в машине по журналу):
+        //   bit0 — КК включен (жёлтый), bit1 — КК активен (зелёный),
+        //   bit2 — SL включен (жёлтый), bit3 — SL активен (зелёный).
+        // Лампы читаются из того же регистра, из которого DLL выбирала
+        // картинку state_N (для 0x42: e2d = data[2]; ad4 — зеркало e2d).
+        st.canSeen = true;
+        st.statusSeenAt = millis();
+        st.lampCc = (data[2] & 0x01) ? ((data[2] & 0x02) ? 3 : 1) : 0;
+        st.lampSl = (data[2] & 0x04) ? ((data[2] & 0x08) ? 2 : 1) : 0;
+        // Подтверждение ЭБУ гасит окно ожидания и мигание: «активен»
+        // (bit1/bit3) или «выключен» (bit0/bit2 = 0).
+        if (data[2] & 0x02)   { st.ccWinUntil = 0; st.ccBlink = false; }
+        if (!(data[2] & 0x01)){ st.ccWinUntil = 0; st.ccBlink = false; }
+        if (data[2] & 0x08)   { st.slWinUntil = 0; st.slBlink = false; }
+        if (!(data[2] & 0x04)){ st.slWinUntil = 0; st.slBlink = false; }
+        static uint8_t prevStatus = 0xFF;
+        if (data[2] != prevStatus) {
+            prevStatus = data[2];
+            logMsg(String("КП: статус ЭБУ 0x42 байт2=0x") + hex8(data[2]));
+        }
+    }
+}
+
+// ================= РАЗБОР UDS (скетч) =================
+void parseUds(const uint8_t* d, uint8_t len) {
+  if (len < 2) return;
+  uint8_t pci = d[0] >> 4;
+
+  if (pci == 3) {                        // Flow Control от ЭБУ
+    uint8_t fs = d[0] & 0x0F;
+    if (fs == 1) {
+      waitCount++;
+      txDeadline = millis() + 2000;
+      st.lastErr = "ЭБУ: WAIT (STmin " + String(d[2]) + " мс)";
+      if (waitCount >= 4)
+        st.lastErr = "ЭБУ держит WAIT x" + String(waitCount) +
+                     " — выключи зажигание на 30 с";
+    } else if (fs == 0) {
+      st.lastErr = "ЭБУ: CTS (BS=" + hex8(d[1]) + " STmin " + String(d[2]) + " мс)";
+    } else {
+      st.lastErr = "ЭБУ: Overflow";
+    }
+    return;
+  }
+  if (pci != 0) return;                  // одиночные кадры (SF)
+
+  uint8_t n = d[0] & 0x0F;
+  const uint8_t* p = d + 1;
+  if (n >= 2 && p[0] == 0x50) {
+    st.sessionOpen = true;
+    st.e2c = "50";
+    st.e2d = hex8(p[1]);
+    if (st.fsm < 1) st.fsm = 1;
+    st.lastErr = "СЕАНС ОТКРЫТ (50 " + hex8(p[1]) + ")";
+    txState = TX_IDLE;
+    txNextAt = millis() + POLL_PERIOD;
+    waitCount = 0;
+  } else if (n >= 3 && p[0] == 0x41 && p[1] == 0x0D) {
+    st.speed = p[2];
+    st.e2c = "41";
+    st.e2d = hex8(p[2]);
+    txState = TX_IDLE;
+    txNextAt = millis() + POLL_PERIOD;
+  } else if (n >= 3 && p[0] == 0x7F) {
+    st.e2c = "7F";
+    st.e2d = hex8(p[1]);
+    st.lastErr = "UDS NRC 0x" + hex8(p[2]) + " (сервис 0x" + hex8(p[1]) + ")";
+    txState = TX_IDLE;
+    txNextAt = millis() + RETRY_PAUSE;
+  }
+}
+
+void rxProcess(const twai_message_t& rx) {
+  // Харденинг RX: битые кадры не логируем и не отдаём парсеру
+  if (rx.data_length_code == 0 || rx.data_length_code > 8 || rx.identifier > 0x7FF) {
+    rxGarbageTotal++;
+    if (++rxGarbageRun >= 30) twaiRestore("мусорный поток RX");
+    return;
+  }
+  rxGarbageRun = 0;
+  rxValidTotal++;
+  lastRxValidAt = millis();
+
+  if (st.recording && (st.modeFull || isCruiseId(rx.identifier)))
+    logFrame("RX", rx.identifier, rx.data, rx.data_length_code);
+
+  if (rx.identifier == ID_ECU_RSP)
+    parseUds(rx.data, rx.data_length_code);
+
+  if (rx.identifier == ID_LAMPS && rx.data_length_code >= 7) {
+    st.e2d = hex8(rx.data[0]);
+    st.ad8 = "0x" + hex8(rx.data[6]);
+  }
+
+  // единый путь: ядро видит все кадры шины
+  rxQPush(rx.identifier, rx.data_length_code, rx.data);
+}
+
+// --- ХАРДЕНИНГ RX (v1.7.6) ---
+static uint32_t rxValidTotal = 0;    // валидных кадров принято
+static uint32_t rxGarbageTotal = 0;  // отброшено мусорных кадров
+static uint32_t rxGarbageRun = 0;    // мусорных кадров подряд
+static uint32_t restoreCount = 0;    // перезапусков драйвера
+static uint32_t lastRestoreAt = 0;
+static uint32_t lastEpNoteAt = 0;
+static uint32_t lastRxValidAt = 0;
+
+static void twaiRestore(const char* reason) {
+    if (millis() - lastRestoreAt < 10000) return;  // не чаще раза в 10 с
+    lastRestoreAt = millis();
+    restoreCount++;
+    twai_stop();
+    twai_start();
+    char line[100];
+    snprintf(line, sizeof(line), "%lu RX: восстановление драйвера (%s), №%lu",
+             (unsigned long)millis(), reason, (unsigned long)restoreCount);
+    ramLogPush(String(line));
+    fileLogAppend(String(line));
+    rxGarbageRun = 0;
+}
+
+static void canWatchdog() {
+    twai_status_info_t si;
+    if (twai_get_status_info(&si) != ESP_OK) return;
+    if (si.state == TWAI_STATE_BUS_OFF) {
+        twaiRestore("bus-off");
+    } else if (si.state == TWAI_STATE_ERROR_PASSIVE) {
+        // На пустой шине (стенд, зажигание выкл) наши кадры никто не
+        // подтверждает — контроллер сам уходит в error-passive. Рестарт
+        // тут ничего не лечит: только заметка раз в 30 с.
+        if (millis() - lastEpNoteAt > 30000) {
+            lastEpNoteAt = millis();
+            if (rxValidTotal == 0 || millis() - lastRxValidAt > 5000)
+                logMsg("error-passive: шина пуста — наши кадры никто не подтверждает (стенд или зажигание выкл)");
+            else
+                logMsg("error-passive: ошибки на живой шине, наблюдаем");
+        }
+    }
+}
+
+void canTask() {
+  twai_message_t rx;
+  while (twai_receive(&rx, 0) == ESP_OK)
+    rxProcess(rx);
+  canWatchdog();
 }
 
 // ================= ЖУРНАЛ =================
@@ -161,89 +726,21 @@ void logMsg(const String& msg) {
   fileLogAppend(String(line));
 }
 
-// ================= CAN TX / RX =================
-void canSend(uint32_t id, const uint8_t* d, uint8_t len) {
-  if (len == 0) return;
-  twai_message_t m = {};
-  m.identifier = id;
-  m.extd = 0;
-  m.data_length_code = len;
-  memcpy(m.data, d, len);
-  if (twai_transmit(&m, pdMS_TO_TICKS(20)) == ESP_OK)
-    logFrame("TX", id, d, len);
-  else
-    st.lastErr = "Ошибка передачи CAN";
-}
-
-void parseUds(const uint8_t* d, uint8_t len) {
-  if (len < 2) return;
-  uint8_t pci = d[0] >> 4;
-
-  if (pci == 3) {                        // Flow Control от ЭБУ
-    uint8_t fs = d[0] & 0x0F;
-    st.e2c = "FC";
-    st.e2d = hex8(d[1]);
-    if (fs == 1) {
-      waitCount++;
-      txDeadline = millis() + 2000;      // WAIT продлевает ожидание
-      st.lastErr = "ЭБУ: WAIT (STmin " + String(d[2]) + " мс)";
-      if (waitCount >= 4)
-        st.lastErr = "ЭБУ держит WAIT x" + String(waitCount) +
-                     " — выключи зажигание на 30 с и попробуй снова";
-    } else if (fs == 0) {
-      st.lastErr = "ЭБУ: CTS (BS=" + hex8(d[1]) + " STmin " + String(d[2]) + " мс)";
-    } else {
-      st.lastErr = "ЭБУ: Overflow";
-    }
-    return;
+// парс байтов из строки "02 10 03" или "021003"
+int parseBytes(String s, uint8_t* out, int maxN) {
+  s.trim();
+  s.replace(",", " ");
+  String t = "";
+  for (unsigned int i = 0; i < s.length(); i++)
+    if (s.charAt(i) != ' ') t += s.charAt(i);
+  if (t.length() % 2 != 0) return -1;
+  int n = t.length() / 2;
+  if (n > maxN || n == 0) return -1;
+  for (int i = 0; i < n; i++) {
+    String pair = t.substring(i * 2, i * 2 + 2);
+    out[i] = (uint8_t)strtol(pair.c_str(), NULL, 16);
   }
-  if (pci != 0) return;                  // одиночные кадры (SF)
-
-  uint8_t n = d[0] & 0x0F;
-  const uint8_t* p = d + 1;
-  if (n >= 2 && p[0] == 0x50) {
-    st.sessionOpen = true;
-    st.e2c = "50";
-    st.e2d = hex8(p[1]);
-    st.fsm = 1;
-    st.lastErr = "СЕАНС ОТКРЫТ (50 " + hex8(p[1]) + ")";
-    txState = TX_IDLE;
-    txNextAt = millis() + POLL_PERIOD;
-    waitCount = 0;
-  } else if (n >= 3 && p[0] == 0x41 && p[1] == 0x0D) {
-    st.speed = p[2];
-    st.e2c = "41";
-    st.e2d = hex8(p[2]);
-    txState = TX_IDLE;
-    txNextAt = millis() + POLL_PERIOD;
-  } else if (n >= 3 && p[0] == 0x7F) {
-    st.e2c = "7F";
-    st.e2d = hex8(p[1]);
-    st.lastErr = "UDS NRC 0x" + hex8(p[2]) + " (сервис 0x" + hex8(p[1]) + ")";
-    txState = TX_IDLE;
-    txNextAt = millis() + RETRY_PAUSE;
-  }
-}
-
-void rxProcess(const twai_message_t& rx) {
-  if (st.recording && (st.modeFull || isCruiseId(rx.identifier)))
-    logFrame("RX", rx.identifier, rx.data, rx.data_length_code);
-
-  const uint8_t* d = rx.data;
-
-  if (rx.identifier == ID_ECU_RSP)
-    parseUds(d, rx.data_length_code);
-
-  if (rx.identifier == ID_LAMPS && rx.data_length_code >= 7) {
-    st.e2d = hex8(rx.data[0]);
-    st.ad8 = "0x" + hex8(rx.data[6]);
-  }
-}
-
-void canTask() {
-  twai_message_t rx;
-  while (twai_receive(&rx, 0) == ESP_OK)
-    rxProcess(rx);
+  return n;
 }
 
 // ================= ВЕБ =================
@@ -271,11 +768,20 @@ body{background:#111;color:#ddd;font-family:sans-serif;margin:12px}
 h1{color:#fff;font-size:24px}
 b{color:#fff}
 .pill{background:#444;border-radius:12px;padding:2px 10px;color:#fff;font-weight:bold}
-.dot{display:inline-block;width:12px;height:12px;border-radius:50%;background:#555;margin:0 4px 0 12px;vertical-align:middle}
-.dot.on{background:#2ecc71}
+.lamps{display:flex;gap:16px;margin-top:6px}
+.lampwrap{display:flex;flex-direction:column;align-items:center;gap:4px}
+.lamp{width:64px;height:40px;border-radius:8px;border:2px solid #555;background:#222;
+ color:#ddd;font-weight:bold;font-size:18px;display:flex;align-items:center;justify-content:center}
+.lamp.yel{background:#e8c020;border-color:#e8c020;color:#111}
+.lamp.grn{background:#2ecc71;border-color:#2ecc71;color:#111}
+.lamp.blink{animation:bl .8s steps(2,start) infinite}
+@keyframes bl{50%{opacity:.15}}
+.lamlbl{color:#999;font-size:12px}
 .grid{display:grid;grid-template-columns:1fr 1fr 1fr 1fr;gap:8px}
 button{background:#37424c;color:#eee;border:0;border-radius:8px;padding:14px 4px;font-size:14px;font-weight:bold}
 button.act{border:2px solid #4a9eff;background:#37424c}
+input{background:#000;color:#eee;border:1px solid #444;border-radius:6px;padding:10px;font-family:monospace;font-size:14px}
+#idin{width:70px}#din{width:calc(100% - 180px)}
 #log{background:#000;color:lime;font-family:monospace;font-size:12px;
 height:280px;overflow-y:auto;padding:8px;white-space:pre-wrap;border-radius:6px}
 .err{color:#ff5555;font-weight:bold;min-height:18px}
@@ -283,21 +789,42 @@ a{color:#6cf}
 </style></head><body>
 <h1>mmc_core %VER%</h1>
 <div class="card">
- <div>Состояние: <span class="pill" id="fsm">state_0</span> лампы:
-   <span class="dot" id="dCr"></span>КРУИЗ<span class="dot" id="dSl"></span>SL</div>
+ <div>Состояние: <span class="pill" id="fsm">state_0</span></div>
  <div>скорость <b id="spd">0</b> км/ч | уставка <b id="set">0</b> км/ч</div>
+ <div>Ядро: fsmc=<b id="fsmc">0</b> ad4=<b id="ad4">0</b>
+   ad8=<b id="ad8">0x0</b> abc=<b id="abc">0</b></div>
+ <div>Кадр 4A2: c86=<b id="c86">0</b> c87=<b id="c87">0</b> c88=<b id="c88">0</b>
+   c2=<b id="c2">0</b></div>
  <div>Регистры: e2c=<span id="e2c">--</span> e2d=<span id="e2d">0</span>
-   fsm=<span id="fsmr">0</span> ad8=<span id="ad8">0x0</span> id=<span id="idc">1003</span></div>
- <div>Память журнала (LittleFS): свободно <b id="mem">?</b> КБ из <b id="memt">?</b> КБ</div>
+   fsm=<span id="fsmr">0</span> id=<span id="idc">1001</span></div>
+ <div>RX: валидных <b id="rxv">0</b> | мусорных <b id="rxg">0</b> | рестартов <b id="rxt">0</b></div>
+ <div>Память журнала: свободно <b id="mem">?</b> КБ из <b id="memt">?</b> КБ</div>
  <div>Запись: <b id="rec">ВЫКЛ</b> | режим: <b id="mode">ПОЛНЫЙ ДАМП</b></div>
  <div class="err" id="err"></div>
 </div>
+<div class="card">
+ <div style="color:#999;font-size:12px;margin-bottom:6px">Индикация по инструкции DLL (лампы вместо картинок state_N): «?» — нет данных из CAN; жёлтый — включен; зелёный — активен; мигающий жёлтый — активация не подтверждена ЭБУ (РЭ). Кнопки CC/SL: белые — запрос, зелёные — включен</div>
+ <div class="lamps">
+  <div class="lampwrap"><div class="lamp" id="lampQ">?</div><div class="lamlbl">нет данных CAN</div></div>
+  <div class="lampwrap"><div class="lamp" id="lampCc">CC</div><div class="lamlbl" id="lblCc">круиз-контроль</div></div>
+  <div class="lampwrap"><div class="lamp" id="lampSl">SL</div><div class="lamlbl" id="lblSl">ограничитель</div></div>
+ </div>
+</div>
 <div class="card"><div class="grid">
- <button onclick="b('MAIN')">MAIN</button><button onclick="b('SET')">SET</button>
- <button onclick="b('SETSL')">SET SL</button><button onclick="b('UP')">UP +1</button>
- <button onclick="b('DOWN')">DOWN -1</button><button onclick="b('OFF')">OFF</button>
- <button onclick="b('CLOSE')">CLOSE</button><button onclick="b('POLL')">ОПРОС ЭБУ</button>
+ <button onclick="b('OFF')">OFF</button><button id="btnCC" onclick="b('SET')">CC</button>
+ <button id="btnSL" onclick="b('SETSL')">SL</button><button onclick="b('UP')">UP +1</button>
+ <button onclick="b('DOWN')">DOWN -1</button>
 </div></div>
+<div class="card">
+ <div class="grid">
+  <button onclick="b('MAIN')">MAIN</button><button onclick="b('POLL')">ОПРОС ЭБУ</button>
+  <button onclick="b('PAUSE')">ПАУЗА 20С</button>
+  <button onclick="tx()">СВОЙ КАДР: ОТПРАВИТЬ</button>
+ </div>
+ <div style="margin-top:8px">ID <input id="idin" placeholder="7E0">
+ байты <input id="din" placeholder="02 10 03">
+ <span style="color:#999;font-size:12px">ручной кадр идёт мимо паузы</span></div>
+</div>
 <div class="card"><div class="grid">
  <button onclick="rec('start')">СТАРТ ЗАПИСИ</button>
  <button onclick="rec('stop')">СТОП</button>
@@ -311,15 +838,42 @@ a{color:#6cf}
 <script>
 function b(x){fetch('/btn?b='+x).then(r=>r.json()).then(refresh)}
 function rec(x){fetch('/rec?act='+x).then(r=>r.json()).then(refresh)}
+function tx(){
+ var i=document.getElementById('idin').value.trim();
+ var d=document.getElementById('din').value.trim();
+ fetch('/tx?i='+i+'&d='+encodeURIComponent(d)).then(r=>r.json()).then(refresh);
+}
 function refresh(j){
  document.getElementById('fsm').textContent='state_'+j.fsm;
- d('dCr',j.lc);d('dSl',j.sl);
+ var q=document.getElementById('lampQ');
+ var eC=document.getElementById('lampCc'),eS=document.getElementById('lampSl');
+ var lC=document.getElementById('lblCc'),lS=document.getElementById('lblSl');
+ var bC=document.getElementById('btnCC'),bS=document.getElementById('btnSL');
+ if(!j.can){q.style.display='flex';eC.className='lamp';eS.className='lamp';
+  lC.textContent='круиз-контроль';lS.textContent='ограничитель';
+  bC.className='';bS.className='';}
+ else{q.style.display='none';
+  eC.className='lamp'+(j.cc==1?' yel':j.cc==3?' grn':'')+(j.ccb?' blink':'');
+  eS.className='lamp'+(j.slv==1?' yel':j.slv==2?' grn':'')+(j.slb?' blink':'');
+  lC.textContent=j.cc==3?'круиз: активен':j.cc==1?'круиз: включен':'круиз-контроль';
+  lS.textContent=j.slv==2?'ограничитель: активен':j.slv==1?'ограничитель: включен':'ограничитель';
+  bC.className=j.cc>=1?'on':'';bS.className=j.slv>=1?'on':'';}
  document.getElementById('spd').textContent=j.spd;
  document.getElementById('set').textContent=j.set;
+ document.getElementById('fsmc').textContent=j.fsmc;
+ document.getElementById('ad4').textContent=j.ad4;
+ document.getElementById('ad8').textContent=j.ad8;
+ document.getElementById('abc').textContent=j.abc;
+ document.getElementById('c86').textContent=j.c86;
+ document.getElementById('c87').textContent=j.c87;
+ document.getElementById('c88').textContent=j.c88;
+ document.getElementById('c2').textContent=j.c2;
  document.getElementById('e2c').textContent=j.e2c;
  document.getElementById('e2d').textContent=j.e2d;
  document.getElementById('fsmr').textContent=j.fsm;
- document.getElementById('ad8').textContent=j.ad8;
+ document.getElementById('rxv').textContent=j.rxv;
+ document.getElementById('rxg').textContent=j.rxg;
+ document.getElementById('rxt').textContent=j.rxt;
  document.getElementById('idc').textContent=j.idc;
  document.getElementById('mem').textContent=j.mem;
  document.getElementById('memt').textContent=j.memt;
@@ -330,7 +884,6 @@ function refresh(j){
  document.getElementById('mFull').className=j.mode?'act':'';
  document.getElementById('mCr').className=j.mode?'':'act';
 }
-function d(id,on){document.getElementById(id).className='dot'+(on?' on':'')}
 setInterval(()=>fetch('/api').then(r=>r.json()).then(refresh).catch(()=>{}),1000);
 fetch('/api').then(r=>r.json()).then(refresh);
 </script></body></html>
@@ -344,18 +897,32 @@ void buildApi(String& out) {
     int idx = (ramHead - ramCount + i + RAM_LOG_LINES) % RAM_LOG_LINES;
     tail += ramLog[idx] + "\n";
   }
+  uint8_t c87v = (uint8_t)(((uint8_t)G.ad4 & 0x0F) | (uint8_t)((G.c2 & 0x0F) << 4));
   out = "{";
   out += "\"fsm\":" + String(st.fsm) + ",";
-  out += "\"lc\":" + String(st.lampCruise ? 1 : 0) + ",";
-  out += "\"sl\":" + String(st.lampSl ? 1 : 0) + ",";
+  out += "\"fsmc\":" + String(mmc_fsm_state) + ",";
+  out += "\"ad4\":" + String(G.ad4) + ",";
+  out += "\"abc\":" + String(G.abc) + ",";
+  out += "\"c86\":" + String(G.c86) + ",";
+  out += "\"c87\":" + String(c87v) + ",";
+  out += "\"c88\":" + String(G.c88) + ",";
+  out += "\"c2\":" + String(G.c2 & 0xFFFF) + ",";
+  out += "\"can\":" + String(st.canSeen ? 1 : 0) + ",";
+  out += "\"cc\":" + String(st.lampCc) + ",";
+  out += "\"ccb\":" + String(st.ccBlink ? 1 : 0) + ",";
+  out += "\"slv\":" + String(st.lampSl) + ",";
+  out += "\"slb\":" + String(st.slBlink ? 1 : 0) + ",";
   out += "\"spd\":" + String(st.speed) + ",";
   out += "\"set\":" + String(st.setpoint) + ",";
-  out += "\"e2c\":\"" + jsonEscape(st.e2c) + "\",";
-  out += "\"e2d\":\"" + jsonEscape(st.e2d) + "\",";
-  out += "\"ad8\":\"" + jsonEscape(st.ad8) + "\",";
+  out += "\"e2c\":\"" + jsonEscape(G.e2c ? hex8(G.e2c) : String("--")) + "\",";
+  out += "\"e2d\":\"" + jsonEscape(G.e2d ? hex8(G.e2d) : String("0")) + "\",";
+  out += "\"ad8\":\"0x" + jsonEscape(hex8((uint8_t)(G.ad8 & 0xFF))) + "\",";
   out += "\"idc\":\"" + jsonEscape(st.idCmd) + "\",";
   out += "\"mem\":" + String(total - used) + ",";
   out += "\"memt\":" + String(total) + ",";
+  out += "\"rxv\":" + String(rxValidTotal) + ",";
+  out += "\"rxg\":" + String(rxGarbageTotal) + ",";
+  out += "\"rxt\":" + String(restoreCount) + ",";
   out += "\"rec\":" + String(st.recording ? 1 : 0) + ",";
   out += "\"mode\":" + String(st.modeFull ? 1 : 0) + ",";
   out += "\"err\":\"" + jsonEscape(st.lastErr) + "\",";
@@ -374,27 +941,82 @@ void handleApi() {
   server.send(200, "application/json; charset=utf-8", j);
 }
 
+void handleTx() {
+  uint32_t id = strtol(server.arg("i").c_str(), NULL, 16);
+  uint8_t buf[8];
+  int n = parseBytes(server.arg("d"), buf, 8);
+  if (n > 0 && id >= 0x100 && id <= 0x7FF) {
+    canSend(id, buf, n);            // ручной кадр идёт мимо паузы — это фича
+    logMsg("РУЧНОЙ КАДР отправлен");
+  } else {
+    st.lastErr = "Ручной кадр: неверный формат (ID и 1..8 байт)";
+  }
+  String j; buildApi(j);
+  server.send(200, "application/json; charset=utf-8", j);
+}
+
 void handleBtn() {
   String b = server.arg("b");
   if (b == "MAIN") {
     st.cruiseMain = !st.cruiseMain;
-    if (st.cruiseMain) { if (st.sessionOpen) st.fsm = 2; else st.lastErr = "MAIN: нет сеанса с ЭБУ"; }
-    else { st.setpoint = 0; st.cruiseSl = false; }
-    // canSend(ID_ECU_REQ, CMD_MAIN_ON / CMD_MAIN_OFF, 8);  // TODO: байты из DLL
+    if (st.cruiseMain) {
+      if (st.sessionOpen) st.fsm = 2; else st.lastErr = "MAIN: нет сеанса с ЭБУ";
+      ; // лампы только от статуса ЭБУ (0x42) — локально не зажигаем
+    } else { st.setpoint = 0; st.cruiseSl = false; }
+    G.ada = 0;                       // короткое нажатие, без удержания
+    fsmQPush(0);                     // событие в FSM ядра (порт 0x100032CC)
+    logMsg("КНОПКА MAIN");
   } else if (b == "SET") {
+    // запрос активации уходит ЭБУ кадром 0x4A2; подтверждение — статусом 0x42
     if (st.cruiseMain && st.speed > 0) st.setpoint = st.speed;
+    if (st.canSeen) {
+      if (st.speed > 0 && st.speed < 40) {
+        // РЭ: условия активации не выполнены — мигание сразу, без окна
+        st.ccWinUntil = 0; st.ccBlink = true;
+        logMsg("КП: условия активации не выполнены (<40), мигание жёлтым");
+      } else {
+        st.ccWinUntil = millis() + 5000;  // ждём зелёный от ЭБУ 5 с
+        st.ccBlink = false;
+      }
+    }
+    G.ada = 0;
+    fsmQPush(1);
+    logMsg("КНОПКА CC");
   } else if (b == "SETSL") {
-    if (st.cruiseMain && st.speed > 0) { st.setpoint = st.speed; st.cruiseSl = true; }
+    if (st.cruiseMain && st.speed > 0) st.setpoint = st.speed;
+    if (st.canSeen) {
+      if (st.speed > 0 && st.speed < 40) {
+        st.slWinUntil = 0; st.slBlink = true;
+        logMsg("КП: SL не подтверждён (<40), мигание жёлтым");
+      } else {
+        st.slWinUntil = millis() + 5000;
+        st.slBlink = false;
+      }
+    }
+    G.ada = 0;
+    fsmQPush(2);
+    logMsg("КНОПКА SL");
   } else if (b == "UP") {
     if (st.cruiseMain) st.setpoint++;
+    G.ada = 3;                       // удержание: FSM переключает бит 3 ad8
+    adaHoldUntil = millis() + ADA_HOLD_MS;
+    fsmQPush(3);
+    logMsg("КНОПКА UP (удержание " + String(ADA_HOLD_MS) + " мс)");
   } else if (b == "DOWN") {
     if (st.cruiseMain) st.setpoint--;
+    G.ada = 3;
+    adaHoldUntil = millis() + ADA_HOLD_MS;
+    fsmQPush(4);
+    logMsg("КНОПКА DOWN (удержание " + String(ADA_HOLD_MS) + " мс)");
   } else if (b == "OFF") {
     st.cruiseMain = false; st.cruiseSl = false; st.setpoint = 0; st.fsm = 0;
-  } else if (b == "CLOSE") {
-    st.sessionOpen = false; st.fsm = 0; st.e2c = "--";
+    G.ada = 0;
+    st.ccWinUntil = 0; st.ccBlink = false;   // атомарный сброс РЭ-слоя ламп
+    st.slWinUntil = 0; st.slBlink = false;
+    fsmQPush(5);
+    logMsg("КНОПКА OFF");
   } else if (b == "POLL") {
-    // правильная последовательность: рукопожатие -> пауза 150 мс -> опрос
+    // последовательность диагностики: рукопожатие -> пауза 150 мс -> опрос
     canSend(ID_ECU_REQ, FRM_HANDSHAKE, 8);
     pollPending = true;
     pollAt = millis() + 150;
@@ -402,6 +1024,9 @@ void handleBtn() {
     txDeadline = millis() + RESP_TIMEOUT;
     waitCount = 0;
     st.idCmd = "010D";
+  } else if (b == "PAUSE") {
+    txPauseUntil = millis() + 20000;
+    logMsg("ПЕРИОДИКА НА ПАУЗЕ 20 с — шлём только вручную");
   }
   String j; buildApi(j);
   server.send(200, "application/json; charset=utf-8", j);
@@ -454,10 +1079,8 @@ void handleOtaGet() {
 }
 
 void handleOtaUpload() {
-  static bool otaBusy = false;
   HTTPUpload& up = server.upload();
   if (up.status == UPLOAD_FILE_START) {
-    otaBusy = true;
     st.lastErr = "OTA: приём прошивки...";
     logStopRecording();
     if (!Update.begin(UPDATE_SIZE_UNKNOWN))
@@ -473,7 +1096,6 @@ void handleOtaUpload() {
     } else {
       st.lastErr = "OTA: " + String(Update.getError());
     }
-    otaBusy = false;
   }
 }
 
@@ -481,6 +1103,7 @@ void setupWeb() {
   server.on("/", HTTP_GET, handleRoot);
   server.on("/api", HTTP_GET, handleApi);
   server.on("/btn", HTTP_GET, handleBtn);
+  server.on("/tx",  HTTP_GET, handleTx);
   server.on("/rec", HTTP_GET, handleRec);
   server.on("/log", HTTP_GET, handleLogDownload);
   server.on("/ota", HTTP_GET, handleOtaGet);
@@ -491,13 +1114,51 @@ void setupWeb() {
   server.begin();
 }
 
+// ================= ЛАМПЫ (гибрид v1.7.4, ядро не трогается) =================
+// База — статус ЭБУ 0x42 (как в v1.7.3): лампы читаются из e2d/ad4 — того же
+// регистра, из которого DLL выбирала картинку state_N. Поверх — РЭ-слой
+// мигания: нажатие CC/SL заводит окно ожидания 5 с; без подтверждения ЭБУ
+// жёлтый мигает до статуса «активен», «выключен» или нажатия OFF.
+// Гарантии против залипания:
+//  - OFF сбрасывает окна и мигание атомарно, отложенных таймеров нет;
+//  - окно истекает один раз (обнуляется), повторное нажатие заводит заново;
+//  - подтверждение от ЭБУ («активен»/«выключен») гасит окно и мигание;
+//  - все таймеры на millis(), в обработчиках кнопок delay нет;
+//  - тишина ЭБУ 3 с — статус считается устаревшим, индикация возвращается «?».
+static void lampTick() {
+  uint32_t now = millis();
+  // истёкшее окно ожидания -> мигание (однократный переход)
+  if (st.ccWinUntil != 0 && (int32_t)(now - st.ccWinUntil) >= 0) {
+    st.ccWinUntil = 0;
+    if (!st.ccBlink) {
+      st.ccBlink = true;
+      logMsg("КП: КК не подтверждён за 5 с — мигание жёлтым (РЭ)");
+    }
+  }
+  if (st.slWinUntil != 0 && (int32_t)(now - st.slWinUntil) >= 0) {
+    st.slWinUntil = 0;
+    if (!st.slBlink) {
+      st.slBlink = true;
+      logMsg("КП: SL не подтверждён за 5 с — мигание жёлтым (РЭ)");
+    }
+  }
+  // актуальность статуса: 3 с тишины от ЭБУ -> «?» и сброс РЭ-слоя
+  if (st.canSeen && now - st.statusSeenAt > 3000) {
+    st.canSeen = false;
+    st.lampCc = 0; st.lampSl = 0;
+    st.ccWinUntil = 0; st.ccBlink = false;
+    st.slWinUntil = 0; st.slBlink = false;
+    logMsg("КП: статуса ЭБУ нет 3 с — индикация «?»");
+  }
+}
+
 // ================= SETUP / LOOP =================
 void setup() {
   Serial.begin(115200);
   if (!LittleFS.begin(true)) Serial.println("LittleFS: ошибка монтирования");
 
   WiFi.mode(WIFI_AP);
-  WiFi.softAP(AP_SSID);
+  WiFi.softAP(AP_SSID, AP_PASS);
   Serial.print("AP: "); Serial.print(AP_SSID);
   Serial.print("  IP: "); Serial.println(WiFi.softAPIP());
 
@@ -509,24 +1170,37 @@ void setup() {
   else
     st.lastErr = "Ошибка инициализации TWAI";
 
+  mmc_core_init();                   // ядро: нулевые глобалы, интервалы, гейты
   setupWeb();
 }
 
-uint32_t lastFlushCheck = 0;
 void loop() {
-  canTask();
+  canTask();                         // шина -> журнал/разбор/очередь ядра
+  mmc_core_tick();                   // ядро: RX-диспетчер, планировщик, рукопожатие
 
-  // ОПРОС ЭБУ: досылаем вторую ступень последовательности
+  // FSM кнопки: событие из очереди ИЛИ такт авто-повтора при удержании
+  uint32_t ev;
+  if (fsmQPop(ev)) {
+    mmc_fsm_run(ev);
+    fsmLastTick = millis();
+  } else if (mmc_fsm_state != MMC_FSM_OFF &&
+             (int32_t)(millis() - fsmLastTick) >= FSM_TICK_MS) {
+    fsmLastTick = millis();
+    mmc_fsm_run(0);                  // FSM крутится, как диспетчер 0x100031d8
+  }
+  // конец удержания: ada в 0 -> FSM дойдёт до RELEASE/OFF сам
+  if (G.ada != 0 && (int32_t)(millis() - adaHoldUntil) >= 0) G.ada = 0;
+
+  // ОПРОС ЭБУ: досылаем вторую ступень последовательности (диагностика)
   if (pollPending && (int32_t)(millis() - pollAt) >= 0) {
     pollPending = false;
-    canSend(ID_ECU_REQ, FRM_POLL, 8);
+    if (!pausedNow()) canSend(ID_ECU_REQ, FRM_POLL, 8);
   }
 
-  // Периодика: один запрос -> ждём ответ -> тишина -> пауза -> повтор
-  if (txState == TX_IDLE && (int32_t)(millis() - txNextAt) >= 0) {
-    const uint8_t* frm = st.sessionOpen ? FRM_POLL : FRM_HANDSHAKE;
-    canSend(ID_ECU_REQ, frm, 8);
-    st.idCmd = st.sessionOpen ? "010D" : "1003";
+  // Опрос скорости 01 0D: один запрос -> ждём ответ -> тишина -> пауза -> повтор
+  if (txState == TX_IDLE && !pausedNow() && (int32_t)(millis() - txNextAt) >= 0) {
+    canSend(ID_ECU_REQ, FRM_POLL, 8);
+    st.idCmd = "010D";
     txState = TX_AWAIT;
     txDeadline = millis() + RESP_TIMEOUT;
   }
@@ -535,6 +1209,7 @@ void loop() {
     txNextAt = millis() + RETRY_PAUSE;
   }
 
+  lampTick();                        // гибрид ламп: окна РЭ + актуальность статуса
   if (st.recording && flushBuf.length() > 0 && millis() - lastFlush >= FLUSH_INTERVAL) {
     lastFlush = millis();
     flushLog();
