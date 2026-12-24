@@ -59,7 +59,7 @@ void canInit() {
   twai_general_config_t g = TWAI_GENERAL_CONFIG_DEFAULT((gpio_num_t)CAN_TX_PIN,
                                                         (gpio_num_t)CAN_RX_PIN, TWAI_MODE_NORMAL);
   twai_timing_config_t t = TWAI_TIMING_CONFIG_500KBITS();
-  twai_filter_config_t f = TWAI_FILTER_ACCEPT_ALL();
+  twai_filter_config_t f = TWAI_FILTER_CONFIG_ACCEPT_ALL();
   twai_driver_install(&g, &t, &f);
   twai_start();
 }
@@ -104,13 +104,13 @@ void canSend4A2() {
     sawAckAfterCmd = false;
   }
 
-  twai_write_frame(&msg, pdMS_TO_TICKS(20));
+  twai_transmit(&msg, pdMS_TO_TICKS(20));
   pulseOnoff = pulseCancel = pulseFsm = false;
 }
 
 void canPoll35D() {
   twai_message_t msg;
-  while (twai_read_frame(&msg, 0) == ESP_OK) {
+  while (twai_receive(&msg, 0) == ESP_OK) {
     if (msg.identifier == CAN_ID_35D) {
       for (int i = 0; i < 8; i++) last35D[i] = msg.data[i];
       got35D = true;
@@ -125,7 +125,7 @@ void canPoll35D() {
         if (millis() - lastCmdMs <= ACK_WINDOW_MS) sawAckAfterCmd = true;
       }
 
-      if (!wasActive && cruiseActive)  prevCruise = true;   // для веба: событие активации
+      if (!wasActive && cruiseActive)  prevCruise = true;   // событие активации
       if (wasActive && !cruiseActive)  prevCruise = false;
     }
   }
