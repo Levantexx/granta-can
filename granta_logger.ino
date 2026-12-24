@@ -167,6 +167,8 @@ a{color:#6cf}
 <div class="st"><span id="led"></span><span id="st">—</span></div>
 <button class="big" ontouchstart="s('DOWN')" ontouchend="r('DOWN')" onmousedown="s('DOWN')" onmouseup="r('DOWN')">SET −</button>
 <button class="sm" ontouchstart="s('UP')" ontouchend="r('UP')" onmousedown="s('UP')" onmouseup="r('UP')">RES +</button>
+<button class="sm" onclick="t('ON')">ВКЛ / ВЫКЛ</button>
+
 <button class="sm" onclick="t('CN')">ОТМЕНА</button>
 <div class="ack"><span id="aled"></span><span id="ack">—</span></div>
 <div class="tx">4A2: <span id="tx">—</span></div>
