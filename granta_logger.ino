@@ -680,8 +680,7 @@ static void testTick() {
     if (twai_get_status_info(&s) == ESP_OK) {
       testLog(String("состояние=") + twaiStateName(s.state) +
               " txErr=" + s.tx_error_counter + " rxErr=" + s.rx_error_counter +
-              " txLost=" + s.tx_failed_count + " rxMiss=" + s.rx_missed_count +
-              " rxOvr=" + s.rx_overrun_count +
+              " txLost=" + s.tx_failed_count + " rxLost=" + s.rx_lost_count +
               " txOk=" + st.txOk + " txFail=" + st.txErr);
     } else testLog("не удалось получить статус TWAI");
     testLog(String("35D: ") + (st.p35d ? (String("период=") + st.p35d + " мс (EMA)") : String("период не измерен")) +
@@ -1034,8 +1033,7 @@ function applyLog(){
   if(!show){ if(flt=='4a2') show=L.indexOf('4A2:')>=0;
    else if(flt=='35d') show=L.indexOf('35D:')>=0;
 }
-  if(show) out+=L+'
-';
+  if(show) out+=L+'\n';
  }
  document.getElementById('log').textContent=out;
  var el=document.getElementById('log'); el.scrollTop=el.scrollHeight;
