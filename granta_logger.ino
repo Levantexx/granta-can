@@ -675,17 +675,24 @@ static void testTick() {
 
   switch (tst.stage) {
 
-  case TST_T1: {   // статус шины, счётчики, фактический период 35D
+
+  case TST_T1: {   // статус шины, счётчики, период 35D
     twai_status_info_t s;
     if (twai_get_status_info(&s) == ESP_OK) {
-      testLog(String("состояние=") + twaiStateName(s.state) +
-              " txErr=" + s.tx_error_counter + " rxErr=" + s.rx_error_counter +
-              " txLost=" + s.tx_failed_count + " rxLost=" + s.rx_lost_count +
-              " txOk=" + st.txOk + " txFail=" + st.txErr);
-    } else testLog("не удалось получить статус TWAI");
-    testLog(String("35D: ") + (st.p35d ? (String("период=") + st.p35d + " мс (EMA)") : String("период не измерен")) +
-            (st.canSeen ? " — принимается" : " — НЕ виден"));
-    tst.stage = TST_T2; tst.step = 0; tst.tNext = millis() + 150;
+      String msg = "состояние=" + twaiStateName(s.state)
+               + " txErr=" + String(s.tx_error_counter)
+               + " rxErr=" + String(s.rx_error_counter)
+               + " txLost=" + String(s.tx_failed_count)
+               + " arbLost=" + String(s.arb_lost_count)
+               + " txOk=" + String(st.txOk)
+               + " txFail=" + String(st.txErr);
+      testLog(msg);
+    } else {
+      testLog("не удалось получить статус TWAI");
+    }
+    tst.stage = TST_T2;
+    tst.step = 0;
+    tst.tNext = millis() + 150;
     break;
   }
 
