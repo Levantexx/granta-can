@@ -780,8 +780,7 @@ static void testTick() {
 testLog(String("состояние=")   , twaiStateName(s.state)
        , " txErr="   , s.tx_error_counter
        , " rxErr="   , s.rx_error_counter
-       , " txLost="   , s.tx_failed_count
-       , " arbLost="   , s.arb_lost_count  // ← исправлено здесь
+       , " txLost=" + s.tx_failed_count + " rxLost=" + s.arb_lost_count +
        , " txOk="   , st.txOk
        , " txFail="   , st.txErr);
 
