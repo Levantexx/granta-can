@@ -782,14 +782,14 @@ static void testTick() {
       buildSpecFrame(v, (uint8_t)(tst.idx & 0x0F), f);
       canSend(MMC_CAN_ID_CRUISE, f, 8);
      
-      
-
-testLog(String("состояние=")   , twaiStateName(s.state)
-       , " txErr="   , s.tx_error_counter
-       , " rxErr="   , s.rx_error_counter
-       , " txLost=" + s.tx_failed_count + " rxLost=" + s.arb_lost_count +
-       , " txOk="   , st.txOk
-       , " txFail="   , st.txErr);
+      String msg = "состояние=" + twaiStateName(s.state)
+               + " txErr=" + String(s.tx_error_counter)
+               + " rxErr=" + String(s.rx_error_counter)
+               + " txLost=" + String(s.tx_failed_count)
+               + " arbLost=" + String(s.arb_lost_count)
+               + " txOk=" + String(st.txOk)
+               + " txFail=" + String(st.txErr);
+      testLog(msg);
 
 
       
