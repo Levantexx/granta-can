@@ -679,8 +679,8 @@ static void testTick() {
     twai_status_info_t s;
     if (twai_get_status_info(&s) == ESP_OK) {
       testLog(String("состояние=") + twaiStateName(s.state) +
-              " txErr=" + s.tx_error_counter + " rxErr=" + s.rx_error_counter +
-              " txLost=" + s.tx_failed_count + " rxLost=" + s.rx_lost_count +
+              " txErr=" + s.tx_error_count + " rxErr=" + s.rx_error_count +
+              " txLost=" + s.tx_failed_count + " rxMissed=" + s.rx_missed_count + " rxOverrun=" + s.rx_overrun_count +
               " txOk=" + st.txOk + " txFail=" + st.txErr);
     } else testLog("не удалось получить статус TWAI");
     testLog(String("35D: ") + (st.p35d ? (String("период=") + st.p35d + " мс (EMA)") : String("период не измерен")) +
