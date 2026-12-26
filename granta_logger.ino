@@ -298,7 +298,7 @@ static void buildSpecFrame(uint8_t ad8v, uint8_t p1, uint8_t *f) {
 static void testLog(const String &s) { logMsg(String("[") + (tst.stage ? TST_NAMES[tst.stage] : "ТЕСТ") + "] " + s); }
 
 static bool twaiReinstallMode(twai_mode_t mode) {
-  twai_stop();                          // ← ИСПРАВЛЕНИЕ 1: остановить перед uninstall
+  twai_stop();
   twai_driver_uninstall();
   twai_general_config_t g = TWAI_GENERAL_CONFIG_DEFAULT(CAN_TX_PIN, CAN_RX_PIN, mode);
   twai_timing_config_t t = TWAI_TIMING_CONFIG_500KBITS();
@@ -312,7 +312,7 @@ void testStop() { if (!tst.stage) return; if (tst.stage == TST_T2) twaiReinstall
 void testTick() {
   if (tst.stage == 0) return;
   if ((int32_t)(millis() - tst.tNext) < 0) return;
-  uint8_t f;
+  uint8_t f[8];
   switch (tst.stage) {
   case TST_T1: {
     twai_status_info_t s;
@@ -375,7 +375,7 @@ void testTick() {
   case TST_T8: {
     if (tst.step == 0) {
       tst.step = 1; tst.tMark = udsRespCount;
-      uint8_t f; for (int i = 0; i < 8; i++) f[i] = 0xAA; f = 2; memcpy(&f, (uint8_t[]){0x10, 0x01}, 2);
+      uint8_t f[8]; for (int i = 0; i < 8; i++) f[i] = 0xAA; f = 2; memcpy(&f, (uint8_t[]){0x10, 0x01}, 2);
       canSend(0x7E0, f, 8);
       testLog("T8: 10 01 -> жду 7E8"); tst.tNext = millis() + 2000; tst.stat = "жду";
     } else {
@@ -486,7 +486,7 @@ void handleRec() {
 void handleRawTx() {
   String idS = server.arg("id"); String dS = server.arg("d");
   uint32_t id = (uint32_t)strtoul(idS.c_str(), NULL, 16);
-  uint8_t d = {0}; uint8_t len = 0; int pos = 0;
+  uint8_t d[8] = {0}; uint8_t len = 0; int pos = 0;
   while (len < 8 && pos < (int)dS.length()) { while (pos < (int)dS.length() && dS.charAt(pos) == ' ') pos++; if (pos >= (int)dS.length()) break; String tok = dS.substring(pos, pos + 2); d[len++] = (uint8_t)strtoul(tok.c_str(), NULL, 16); pos += 2; }
   if (id >= 0x100 && id <= 0x7FF && len > 0) { if (canSend(id, d, len)) logMsg(String("[RAW] отправлен ") + idS); else st.lastErr = "RAW: ошибка"; } else { st.lastErr = "RAW: плохой ID или длина"; logMsg("[RAW] отклонено"); }
   String j; buildApi(j); server.send(200, "application/json; charset=utf-8", j);
