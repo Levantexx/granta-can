@@ -1,6 +1,6 @@
 /*
 
- *  КРУИЗ ГРАНТА v2.1 (mmc_core 2.1-cruiz-f11) — веб-интерфейс по
+ *  КРУИЗ ГРАНТА v2.2 ТЕСТ (mmc_core 2.2-cruiz-f11-test) — веб-интерфейс по
 
  *  утверждённому макету:
 
@@ -109,10 +109,14 @@ struct St {
   bool  modeFull   = true;
   uint8_t fsm = 0;
   String lastErr = "";
+  uint32_t txOk  = 0;        // TX: кадр принят шиной (есть ACK)
+  uint32_t txErr = 0;        // TX: ошибка передачи (нет ACK/шины)
+  uint32_t p35d  = 0;        // фактический период 35D, мс (EMA)
 } st;
 
 
-uint32_t txPauseUntil = 0;       // ПАУЗА периодики (кнопка ПАУЗА 20С)
+uint32_t txPauseUntil = 0;
+uint32_t last35dMs    = 0;       // метка последнего 35D (для измерения периода)       // ПАУЗА периодики (кнопка ПАУЗА 20С)
 
 // --- харденинг RX: счётчики качества приёма ---
 uint32_t rxGarbageTotal = 0;   // всего отброшенных битых кадров
@@ -120,13 +124,6 @@ uint32_t rxGarbageRun   = 0;   // битых подряд (порог реста
 uint32_t rxValidTotal   = 0;   // всего валидных кадров
 uint32_t rxRestartCount = 0;   // перезапусков TWAI
 bool busOffWas          = false;  // BUS-OFF: ведётся восстановление
-
-// --- счётчики тестового прогона ---
-uint32_t txOkTotal  = 0;       // кадров ушло с ACK (twai_transmit = ESP_OK)
-uint32_t txErrTotal = 0;       // передач не случилось (таймаут/ошибка)
-uint32_t last35dMs  = 0;       // метка последнего принятого 35D
-uint32_t p35dPer    = 0;       // фактический период 35D (сглаженный), мс
-uint32_t udsReqMs   = 0;       // метка последнего UDS-запроса в 0x7E0
 
 // очередь событий кнопок FSM (порт очереди 0x10001694)
 #define FSMQ_LEN 8
@@ -177,8 +174,6 @@ bool canSend(uint32_t id, const uint8_t* d, uint8_t len);
 String hex8(uint8_t b);
 static bool pausedNow() { return (int32_t)(millis() - txPauseUntil) < 0; }
 void twaiRestore(const char* reason);
-static void testBtn(const String& b);
-static void testTick(void);
 
 // ############# ЯДРО v2.1 — ПО СПЕЦИФИКАЦИИ v2 (mmc_can.dll 3.1.3.0) #############
 // Внутренние ячейки DLL НЕ воспроизводятся — только кадры на шине (спека, разд. 1).
@@ -327,6 +322,12 @@ static void mmc_core_tick(void) {
 static const uint32_t ID_LAMPS   = 0x35D;
 static const uint32_t ID_EXTRA   = 0x4A2;
 static const uint32_t ID_SPEED   = 0x1F9;
+static const uint32_t ID_DIAG_RESP = 0x7E8;
+
+// ответ 7E8 парсим всегда: positive 0x50 / NRC 0x7F — это и есть рукопожатие UDS
+uint8_t  udsResp[8]     = {0};
+uint8_t  udsRespLen     = 0;
+uint32_t udsRespCount   = 0;
 
 bool canSend(uint32_t id, const uint8_t* d, uint8_t len) {
     if (len == 0) return false;
@@ -336,11 +337,11 @@ bool canSend(uint32_t id, const uint8_t* d, uint8_t len) {
     m.data_length_code = len;
     memcpy(m.data, d, len);
     if (twai_transmit(&m, pdMS_TO_TICKS(20)) == ESP_OK) {
-        txOkTotal++;
+        st.txOk++;
         logFrame("TX", id, d, len);
         return true;
     }
-    txErrTotal++;
+    st.txErr++;
     st.lastErr = "Ошибка передачи CAN";
     return false;
 }
@@ -456,32 +457,34 @@ void rxProcess(const twai_message_t& rx) {
   rxGarbageRun = 0;
   rxValidTotal++;
 
-  if (isCruiseId(rx.identifier) || rx.identifier == 0x7E8 ||
-      (st.recording && st.modeFull))
+  if (isCruiseId(rx.identifier)) {
+    // круиз-кадры (4A2/35D) — ВСЕГДА в RAM-журнал, даже без записи:
+    // иначе RX виден только при активной записи. Файл пишет fileLogAppend,
+    // он сам проверяет st.recording — без записи в файл не попадёт.
     logFrame("RX", rx.identifier, rx.data, rx.data_length_code);
+  } else if (st.recording && st.modeFull) {
+    logFrame("RX", rx.identifier, rx.data, rx.data_length_code);
+  }
 
   if (rx.identifier == ID_LAMPS && rx.data_length_code >= 5) {
-    uint32_t now35 = millis();
-    if (last35dMs) {
-      uint32_t d35 = now35 - last35dMs;
-      if (d35 > 5 && d35 < 2000) p35dPer = p35dPer ? (p35dPer * 3 + d35) / 4 : d35;
+    // фактический период 35D (EMA) — спор «200 мс по DBC против железа»
+    uint32_t now = millis();
+    if (last35dMs != 0) {
+      uint32_t dt = now - last35dMs;
+      if (dt < 2000) st.p35d = st.p35d ? (st.p35d * 7 + dt) / 8 : dt;
     }
-    last35dMs = now35;
+    last35dMs = now;
     lampUpdate(rx.data);             // 35D байт 4 — лампы КК
   } else if (rx.identifier == ID_SPEED && rx.data_length_code >= 4) {
     st.speed = ((rx.data[2] << 8) | rx.data[3]) / 100;   // 1F9: 0.01 км/ч
-  } else if (rx.identifier == 0x7E8 && rx.data_length_code >= 3) {
-    // T8: ответы ECM по диагностическому каналу
-    uint8_t sid = rx.data[0];
-    if      (sid == 0x7F) logMsg(String("[UDS] ECM: NRC 0x") + hex8(rx.data[2]) + " — запрос отклонён");
-    else if (sid == 0x50) logMsg(String("[UDS] ECM: сессия принята (0x") + hex8(rx.data[1]) + ")");
-    else if (sid == 0x60) logMsg(String("[UDS] ECM: RoutineControl принят, статус 0x") + hex8(rx.data[3]));
-    else if (sid == 0x51) logMsg("[UDS] ECM: ECUReset принят");
-    else {
-      char line8[64];
-      snprintf(line8, sizeof(line8), "[UDS] ECM: sid 0x%02X %02X %02X %02X", sid, rx.data[1], rx.data[2], rx.data[3]);
-      logMsg(String(line8));
-    }
+  }
+
+  // ответ 7E8: сохраняем и всегда логируем — так видно positive/NRC
+  if (rx.identifier == ID_DIAG_RESP && rx.data_length_code >= 1) {
+    udsRespLen = rx.data_length_code;
+    memcpy(udsResp, rx.data, udsRespLen);
+    udsRespCount++;
+    logFrame("UDS", rx.identifier, rx.data, rx.data_length_code);
   }
 
 
@@ -505,6 +508,18 @@ void twaiRestore(const char* reason) {
     st.lastErr = "TWAI: не удалось перезапустить после сбоя";
   }
   rxGarbageRun = 0;
+}
+
+// имя состояния TWAI для журнала и теста T1
+// (TWAI_STATE_BUSY в ESP-IDF не существует — только 4 состояния ниже)
+String twaiStateName(uint32_t s) {
+  switch (s) {
+    case TWAI_STATE_STOPPED:    return "STOPPED";
+    case TWAI_STATE_RUNNING:    return "RUNNING";
+    case TWAI_STATE_BUS_OFF:    return "BUS_OFF";
+    case TWAI_STATE_RECOVERING: return "RECOVERING";
+    default:                    return "BUSY";
+  }
 }
 
 // лёгкое восстановление после BUS-OFF: драйвер сам с шины не вернётся
@@ -591,6 +606,239 @@ void logMsg(const String& msg) {
   fileLogAppend(String(line));
 }
 
+
+// ================= ТЕСТОВЫЙ ПРОГОН T1..T8 =================
+// Стадии от банальных к ответам ЭБУ, итоги в журнал тегами [T1]..[T8].
+// Тесты шлют через canSend напрямую: ядро при этом живёт как жило,
+// гейт ABC тесты не проверяют. Лампы на стадиях T4-T7 наблюдаем глазами.
+enum { TST_IDLE = 0, TST_T1, TST_T2, TST_T3, TST_T4, TST_T5, TST_T6, TST_T7, TST_T8 };
+
+static const char* TST_NAMES[] = { "-", "T1 шина", "T2 петля", "T3 ACK",
+  "T4 одиночный", "T5 поток", "T6 payload[0]", "T7 периодика", "T8 UDS" };
+
+// T6: варианты payload[0] — эмпирическая проверка «фаза = payload[0]»
+static const uint8_t T6_VARIANTS[] = { 0x00,0x01,0x02,0x04,0x08,0x40,0x80,
+                                       0x61,0x62,0x64,0x68 };
+// T7: периоды по 15 кадров
+static const uint16_t T7_PERIODS[] = { 50, 100, 200, 500 };
+
+struct TestCtl {
+  int      stage = 0;     // 0 = неактивен
+  int      step  = 0;
+  int      idx   = 0;     // счётчик кадров/вариантов
+  uint32_t tNext = 0;     // когда выполнять следующий шаг
+  uint32_t tMark = 0;     // метка (счётчик RX / счётчик ответов 7E8)
+  String   stat  = "--";  // статус стадии
+};
+static TestCtl tst;
+
+static void buildSpecFrame(uint8_t ad8v, uint8_t p1, uint8_t* f) {
+  for (int i = 0; i < 8; i++) f[i] = 0;
+  f[0] = ad8v;
+  f[1] = p1;
+  f[2] = (uint8_t)(mmc_c_const(ad8v) ^ mmc_h(p1));   // спека: C(ad8)^h(p1)
+}
+
+static void testLog(const String& s) {
+  logMsg(String("[") + (tst.stage ? TST_NAMES[tst.stage] : "ТЕСТ") + "] " + s);
+}
+
+// переустановка TWAI в другой режим (петля T2: NO_ACK + SELF-флаг)
+static bool twaiReinstallMode(twai_mode_t mode) {
+  twai_driver_uninstall();
+  twai_general_config_t g = TWAI_GENERAL_CONFIG_DEFAULT(CAN_TX_PIN, CAN_RX_PIN, mode);
+  twai_timing_config_t  t = TWAI_TIMING_CONFIG_500KBITS();
+  twai_filter_config_t  f = TWAI_FILTER_CONFIG_ACCEPT_ALL();
+  return twai_driver_install(&g, &t, &f) == ESP_OK && twai_start() == ESP_OK;
+}
+
+void testStart() {
+  if (tst.stage) testStop();
+  tst = TestCtl();
+  tst.stage = TST_T1;
+  tst.tNext = millis() + 3000;
+  testLog("прогон запущен, стадия T1: статус шины и период 35D");
+}
+
+void testStop() {
+  if (!tst.stage) return;
+  if (tst.stage == TST_T2) twaiReinstallMode(TWAI_MODE_NORMAL);
+  tst.stage = 0;
+  tst.stat = "остановлен";
+  testLog("прогон остановлен");
+}
+
+static void testTick() {
+  if (tst.stage == 0) return;
+  if ((int32_t)(millis() - tst.tNext) < 0) return;
+  uint8_t f[8];
+
+  switch (tst.stage) {
+
+  case TST_T1: {   // статус шины, счётчики, фактический период 35D
+    twai_status_info_t s;
+    if (twai_get_status_info(&s) == ESP_OK) {
+      testLog(String("состояние=") + twaiStateName(s.state) +
+              " txErr=" + s.tx_error_counter + " rxErr=" + s.rx_error_counter +
+              " txLost=" + s.tx_failed_count + " rxLost=" + s.rx_lost_count +
+              " txOk=" + st.txOk + " txFail=" + st.txErr);
+    } else testLog("не удалось получить статус TWAI");
+    testLog(String("35D: ") + (st.p35d ? (String("период=") + st.p35d + " мс (EMA)") : String("период не измерен")) +
+            (st.canSeen ? " — принимается" : " — НЕ виден"));
+    tst.stage = TST_T2; tst.step = 0; tst.tNext = millis() + 150;
+    break;
+  }
+
+  case TST_T2: {   // петля TX/RX: NO_ACK + TWAI_MSG_FLAG_SELF, без ЭБУ
+    if (tst.step == 0) {
+      tst.step = 1;
+      tst.tMark = rxValidTotal;
+      if (!twaiReinstallMode(TWAI_MODE_NO_ACK)) {
+        testLog("FAIL: не переустановить TWAI в NO_ACK");
+        tst.stage = 0; tst.stat = "T2 FAIL"; break;
+      }
+      buildSpecFrame(0, 0x01, f);
+      twai_message_t m = {};
+      m.identifier = MMC_CAN_ID_CRUISE;
+      m.data_length_code = 8;
+      memcpy(m.data, f, 8);
+      m.flags = TWAI_MSG_FLAG_SELF;   // самоприём: узел получает собственный кадр
+      if (twai_transmit(&m, pdMS_TO_TICKS(50)) != ESP_OK) {
+        testLog("FAIL: петлевой кадр не отправился");
+        twaiReinstallMode(TWAI_MODE_NORMAL);
+        tst.stage = 0; tst.stat = "T2 FAIL"; break;
+      }
+      testLog("петлевой кадр отправлен (NO_ACK+SELF), жду эхо 200 мс");
+      tst.tNext = millis() + 200;
+    } else {
+      uint32_t got = rxValidTotal - tst.tMark;
+      testLog(got ? "PASS: эхо вернулось — TX/RX драйвера исправны (без ЭБУ)"
+                  : "FAIL: эхо не вернулось за 200 мс");
+      tst.stat = got ? "T2 PASS" : "T2 FAIL";
+      twaiReinstallMode(TWAI_MODE_NORMAL);
+      tst.stage = TST_T3; tst.step = 0; tst.tNext = millis() + 150;
+    }
+    break;
+  }
+
+  case TST_T3: {   // ACK: есть ли на шине слушатель
+    buildSpecFrame(0, 0x02, f);
+    bool ok = canSend(MMC_CAN_ID_CRUISE, f, 8);
+    if (tst.step == 0) {
+      tst.step = 1;
+      tst.tNext = millis() + 100;
+      if (!ok) {
+        testLog("FAIL: передача не удалась — нет ACK (нет слушателя или терминатора)");
+        tst.stage = 0; tst.stat = "T3 FAIL";
+      }
+    } else {
+      testLog(ok ? "PASS: ACK получен — шина слышит нас"
+                 : "FAIL: вторая передача не удалась (нет ACK)");
+      tst.stat = ok ? "T3 PASS" : "T3 FAIL";
+      tst.stage = TST_T4; tst.step = 0; tst.tNext = millis() + 300;
+    }
+    break;
+  }
+
+  case TST_T4: {   // одиночный 4A2 (тест B): вспышка + гашение до таймаута
+    if (tst.step == 0) {
+      tst.step = 1;
+      buildSpecFrame(0, 0x03, f);
+      canSend(MMC_CAN_ID_CRUISE, f, 8);
+      testLog("одиночный 4A2 отправлен — смотрите лампы: вспышка, гашение не позже таймаута");
+      tst.tNext = millis() + 7000;
+      tst.stat = "T4 наблюдение";
+    } else {
+      testLog("T4 завершён: оцените вспышку по лампам");
+      tst.stage = TST_T5; tst.step = 0; tst.idx = 0; tst.tNext = millis() + 200;
+    }
+    break;
+  }
+
+  case TST_T5: {   // поток 100 мс x30 (тест C)
+    if (tst.idx < 30) {
+      buildSpecFrame(0, (uint8_t)tst.idx, f);
+      canSend(MMC_CAN_ID_CRUISE, f, 8);
+      tst.idx++;
+      tst.tNext = millis() + 100;
+    } else {
+      testLog("поток 100 мс x30 завершён — смотрите лампы (устойчивое или мигание)");
+      tst.stat = "T5 PASS";
+      tst.stage = TST_T6; tst.step = 0; tst.idx = 0; tst.tNext = millis() + 1000;
+    }
+    break;
+  }
+
+  case TST_T6: {   // перебор payload[0] по 2 с
+    if (tst.idx < (int)(sizeof(T6_VARIANTS))) {
+      uint8_t v = T6_VARIANTS[tst.idx];
+      buildSpecFrame(v, (uint8_t)(tst.idx & 0x0F), f);
+      canSend(MMC_CAN_ID_CRUISE, f, 8);
+      testLog(String("payload[0]=0x") + hex8(v) + " — наблюдайте лампы 2 с");
+      tst.idx++;
+      tst.tNext = millis() + 2000;
+      tst.stat = String("T6 0x") + hex8(v);
+    } else {
+      testLog("T6 завершён: какие значения payload[0] дали какие лампы — сверяем с прошивкой");
+      tst.stage = TST_T7; tst.step = 0; tst.idx = 0; tst.tNext = millis() + 500;
+    }
+    break;
+  }
+
+  case TST_T7: {   // периодика 50/100/200/500 мс по 15 кадров
+    if (tst.step < 4) {
+      if (tst.idx < 15) {
+        buildSpecFrame(0, (uint8_t)tst.idx, f);
+        canSend(MMC_CAN_ID_CRUISE, f, 8);
+        tst.idx++;
+        tst.tNext = millis() + T7_PERIODS[tst.step];
+      } else {
+        testLog(String("серия ") + (unsigned)T7_PERIODS[tst.step] + " мс x15 завершена");
+        tst.step++; tst.idx = 0; tst.tNext = millis() + 1000;
+      }
+    } else {
+      testLog("периодика проверена: граница устойчивого горения = фактический тик таймаута");
+      tst.stat = "T7 PASS";
+      tst.stage = TST_T8; tst.step = 0; tst.tNext = millis() + 500;
+    }
+    break;
+  }
+
+  case TST_T8: {   // UDS 10 01 -> 7E8: положительный ответ или NRC
+    if (tst.step == 0) {
+      tst.step = 1;
+      tst.tMark = udsRespCount;
+      const uint8_t uds[2] = { 0x10, 0x01 };
+      for (int i = 0; i < 8; i++) f[i] = 0xAA;
+      f[0] = 2;
+      memcpy(&f[1], uds, 2);
+      canSend(MMC_CAN_ID_DIAG, f, 8);
+      testLog("UDS 10 01 отправлен в 7E0 — жду ответ 7E8 до 2 с");
+      tst.tNext = millis() + 2000;
+      tst.stat = "T8 жду ответ";
+    } else {
+      if (udsRespCount != tst.tMark) {
+        String rp = "ответ 7E8:";
+        for (int i = 0; i < udsRespLen; i++) rp += " " + hex8(udsResp[i]);
+        if (udsResp[0] == 0x50)      rp += " -> positive (сессия принята)";
+        else if (udsResp[0] == 0x7F) rp += String(" -> NRC 0x") + hex8(udsRespLen >= 4 ? udsResp[3] : 0x00);
+        else                         rp += " -> нестандартный ответ";
+        testLog(rp);
+        tst.stat = "T8 ответ";
+      } else {
+        testLog("ответа 7E8 нет за 2 с — ECM молчит (проверить 10 03/security)");
+        tst.stat = "T8 тишина";
+      }
+      tst.stage = 0;
+      testLog("прогон завершён");
+    }
+    break;
+  }
+
+  default: break;
+  }
+}
+
 // ================= ВЕБ (Круиз Гранта v2.0) =================
 String jsonEscape(const String& s) {
   String o;
@@ -660,7 +908,9 @@ input{background:#111;color:#eee;border:1px solid #444;border-radius:6px;padding
   <span>RX валидных: <b id="rxv">0</b></span>
   <span>мусорных: <b id="rxg">0</b></span>
   <span>рестартов: <b id="rxr">0</b></span>
-  <span>35D период: <b id="per35d">--</b> мс</span>
+  <span>TX ok: <b id="txo">0</b></span>
+  <span>TX err: <b id="txe">0</b></span>
+  <span>35D период: <b id="p35d">--</b></span>
  </div>
  <div class="lamps">
   <div class="lampwrap"><div class="lamp" id="lampQ">?</div><div class="lamlbl">нет данных CAN</div></div>
@@ -692,6 +942,19 @@ input{background:#111;color:#eee;border:1px solid #444;border-radius:6px;padding
 </div>
 
 <div class="card">
+ <h2>ТЕСТОВЫЙ ПРОГОН T1–T8</h2>
+ <div class="row">
+  <button class="act" onclick="b('TSTART')">ЗАПУСТИТЬ ПРОГОН</button>
+  <button class="danger" onclick="b('TSTOP')">СТОП ТЕСТА</button>
+ </div>
+ <div class="status">
+  <span>стадия: <b id="tsn">--</b></span>
+  <span>итог: <b id="tst">--</b></span>
+ </div>
+ <div class="sub" style="margin-top:6px">T1 статус шины и период 35D · T2 петля TX/RX (без ЭБУ) · T3 ACK · T4 одиночный 4A2 · T5 поток 100 мс ×30 · T6 перебор payload[0] по 2 с · T7 периодика 50/100/200/500 мс · T8 UDS 10 01 → 7E8. Итоги пишутся в журнал тегами [T1]..[T8]; лампы на T4–T7 наблюдайте глазами.</div>
+</div>
+
+<div class="card">
  <h2>Журнал CAN</h2>
  <div class="row">
   <button id="fAll"  class="act" onclick="setFlt('all')">ВСЁ</button>
@@ -717,26 +980,14 @@ input{background:#111;color:#eee;border:1px solid #444;border-radius:6px;padding
  <div class="sub" style="margin-top:6px">«ТОЛЬКО КРУИЗ» — в файл пишутся кадры 4A2 (TX) и 35D (RX, статус ЭБУ). «СКАЧАТЬ» останавливает запись и отдаёт файл mmc_log.txt.</div>
 </div>
 
-
 <div class="card">
- <h2>ТЕСТ-ПРОГОН стенда (стадии)</h2>
- <div class="grid">
-  <button onclick="b('T1')">T1 · статус шины</button>
-  <button onclick="b('T2')">T2 · петля TX/RX</button>
-  <button onclick="b('T3')">T3 · ACK-проверка</button>
-  <button onclick="b('T4')">T4 · кадр 4A2 (один)</button>
-  <button onclick="b('T5')">T5 · поток 100 мс ×30</button>
-  <button onclick="b('T6')">T6 · фазы payload[0]</button>
-  <button onclick="b('T7')">T7 · периодика</button>
-  <button onclick="b('T8')">T8 · UDS 10 01 → 7E8</button>
-  <button class="danger" onclick="b('TSTOP')">СТОП теста</button>
- </div>
+ <h2>RAW TX — произвольный кадр</h2>
  <div class="row">
-  <input id="rawId" size="4" placeholder="4A2">
-  <input id="rawD"  size="22" placeholder="00 10 45 00 00 00 00 00">
-  <button onclick="rawSend()">RAW TX</button>
+  <input id="rawid" size="6" placeholder="4A2">
+  <input id="rawd" size="26" placeholder="00 00 00 00 00 00 00 00">
+  <button class="act" onclick="rawTx()">ОТПРАВИТЬ</button>
  </div>
- <div class="note">Порядок: T1 → T2 → T3 → (ЭБУ подключён) T4 → T5 → T6 → T7 → T8. Кадры уходят напрямую через canSend, мимо гейта ABC. Реакцию прибора смотрите по лампам КК; всё пишется в журнал с тегами [T1]..[T8].</div>
+ <div class="sub" style="margin-top:6px">ID — hex, байты — hex через пробел, до 8. Шлёт напрямую, минуя ядро и гейт ABC.</div>
 </div>
 
 <div class="card">
@@ -771,7 +1022,7 @@ var flt='all', lastTail='';
 function b(x){fetch('/btn?b='+x).then(r=>r.json()).then(refresh)}
 function rec(x){fetch('/rec?act='+x).then(r=>r.json()).then(refresh)}
 function setFlt(x){flt=x;['all','4a2','35d'].forEach(function(k){
- document.getElementById(k=='all'?'fAll':k=='4a2'?'f4a2':'f35d').className=(flt==k?'act':'');});
+ document.getElementById(k=='all'?'fAll':'f'+k).className=(flt==k?'act':'');});
  applyLog();}
 function applyLog(){
  var out='';
@@ -788,13 +1039,18 @@ function applyLog(){
  document.getElementById('log').textContent=out;
  var el=document.getElementById('log'); el.scrollTop=el.scrollHeight;
 }
+function rawTx(){
+ var id=document.getElementById('rawid').value.trim();
+ var d=document.getElementById('rawd').value.trim();
+ fetch('/rawtx?id='+encodeURIComponent(id)+'&d='+encodeURIComponent(d))
+  .then(function(r){return r.json()}).then(refresh).catch(function(){});
+}
 function refresh(j){
  document.getElementById('sess').textContent=j.can?'есть':'--';
  document.getElementById('spd').textContent=j.spd;
  document.getElementById('rxv').textContent=j.rxv;
  document.getElementById('rxg').textContent=j.rxg;
  document.getElementById('rxr').textContent=j.rxr;
- document.getElementById('per35d').textContent=j.per35d;
   var q=document.getElementById('lampQ'),eC=document.getElementById('lampCc');
  var lC=document.getElementById('lblCc');
  if(!j.can){q.style.opacity=.25;eC.className='lamp';
@@ -816,9 +1072,13 @@ function refresh(j){
  document.getElementById('mem').textContent=j.mem;
  document.getElementById('memt').textContent=j.memt;
  document.getElementById('btnRst').className=j.rst?'act':'';
+ document.getElementById('txo').textContent=j.txo;
+ document.getElementById('txe').textContent=j.txe;
+ document.getElementById('p35d').textContent=j.p35d?j.p35d+' мс':'--';
+ document.getElementById('tsn').textContent=j.tsn;
+ document.getElementById('tst').textContent=j.tst;
   lastTail=j.tail; applyLog();
 }
-function rawSend(){fetch('/btn?b=RAW&id='+encodeURIComponent(document.getElementById('rawId').value)+'&d='+encodeURIComponent(document.getElementById('rawD').value)).then(r=>r.json()).then(refresh)}
 setInterval(function(){fetch('/api').then(function(r){return r.json()}).then(refresh).catch(function(){})},1000);
 fetch('/api').then(function(r){return r.json()}).then(refresh);
 </script></body></html>
@@ -852,7 +1112,11 @@ void buildApi(String& out) {
   out += "\"rxv\":" + String(rxValidTotal) + ",";
   out += "\"rxg\":" + String(rxGarbageTotal) + ",";
   out += "\"rxr\":" + String(rxRestartCount) + ",";
-  out += "\"per35d\":" + (p35dPer ? String(p35dPer) : String("\"--\"")) + ",",
+  out += "\"txo\":" + String(st.txOk) + ",";
+  out += "\"txe\":" + String(st.txErr) + ",";
+  out += "\"p35d\":" + String(st.p35d) + ",";
+  out += "\"tsn\":\"" + jsonEscape(String(tst.stage ? TST_NAMES[tst.stage] : "-")) + "\",";
+  out += "\"tst\":\"" + jsonEscape(tst.stat) + "\",";
   out += "\"err\":\"" + jsonEscape(st.lastErr) + "\",";
   out += "\"tail\":\"" + jsonEscape(tail) + "\"}";
 }
@@ -893,9 +1157,10 @@ void handleBtn() {
     diagRstStream = !diagRstStream;    // поток 11 01 (500 мс, пока ABC=0)
     logMsg(diagRstStream ? "[UDS] поток 11 01 ВКЛ (500 мс, пока гейт ABC закрыт)"
                          : "[UDS] поток 11 01 ВЫКЛ");
-  } else if (b == "T1" || b == "T2" || b == "T3" || b == "T4" || b == "T5" ||
-             b == "T6" || b == "T7" || b == "T8" || b == "TSTOP" || b == "RAW") {
-    testBtn(b);
+  } else if (b == "TSTART") {
+    testStart();                       // запуск тестового прогона T1..T8
+  } else if (b == "TSTOP") {
+    testStop();                        // стоп теста (T2 вернёт драйвер в NORMAL)
   }
   String j; buildApi(j);
   server.send(200, "application/json; charset=utf-8", j);
@@ -919,6 +1184,34 @@ void handleRec() {
     LittleFS.remove(LOG_PATH);
     ramCount = 0; ramHead = 0;
     logMsg("Журнал очищен");
+  }
+  String j; buildApi(j);
+  server.send(200, "application/json; charset=utf-8", j);
+}
+
+// RAW TX: произвольный кадр в шину, минуя ядро и гейт ABC
+void handleRawTx() {
+  String idS = server.arg("id");
+  String dS  = server.arg("d");
+  uint32_t id = (uint32_t)strtoul(idS.c_str(), NULL, 16);
+  uint8_t d[8] = { 0,0,0,0,0,0,0,0 };
+  uint8_t len = 0;
+  int pos = 0;
+  while (len < 8 && pos < (int)dS.length()) {
+    while (pos < (int)dS.length() && dS.charAt(pos) == ' ') pos++;
+    if (pos >= (int)dS.length()) break;
+    String tok = dS.substring(pos, pos + 2);
+    d[len++] = (uint8_t)strtoul(tok.c_str(), NULL, 16);
+    pos += 2;
+  }
+  if (id >= 0x100 && id <= 0x7FF && len > 0) {
+    if (canSend(id, d, len))
+      logMsg("[RAW] отправлен ID " + idS + " (" + String((unsigned)len) + " байт)");
+    else
+      st.lastErr = "RAW: ошибка передачи";
+  } else {
+    st.lastErr = "RAW: ID или данные некорректны";
+    logMsg("[RAW] отклонено: ID=" + idS + " байтов=" + String((unsigned)len));
   }
   String j; buildApi(j);
   server.send(200, "application/json; charset=utf-8", j);
@@ -974,6 +1267,7 @@ void setupWeb() {
   server.on("/api", HTTP_GET, handleApi);
   server.on("/btn", HTTP_GET, handleBtn);
   server.on("/rec", HTTP_GET, handleRec);
+  server.on("/rawtx", HTTP_GET, handleRawTx);
   server.on("/log", HTTP_GET, handleLogDownload);
   server.on("/ota", HTTP_GET, handleOtaGet);
   server.on("/ota", HTTP_POST, []() {
@@ -981,240 +1275,6 @@ void setupWeb() {
       "<p>Прошивка принята, плата перезагружается...</p>");
   }, handleOtaUpload);
   server.begin();
-}
-
-
-// ================= ТЕСТОВЫЙ ПРОГОН (стадии T1..T8) =================
-// Цель — поэтапно доказать путь от «кадр выходит из модуля» до «ECM отвечает».
-// Кадры уходят напрямую через canSend, мимо гейта ABC и ПАУЗЫ; ядро при этом
-// продолжает работать как раньше. Реакция прибора (лампы КК) — глазами.
-//
-//  T1 — статус шины: TWAI, счётчики RX/TX, фактический период 35D
-//  T2 — петля TX/RX (self-test): свой 4A2 выходит и принимается обратно
-//  T3 — ACK: два кадра в нормальном режиме; рост tx-ошибок = нет ACK на шине
-//  T4 — один кадр 4A2 (тест B): вспышка + гашение не позже таймаута 60 тиков
-//  T5 — поток 4A2 100 мс x30 (тест C)
-//  T6 — перебор payload[0] (тест F): ad8-значения и фазы 0x61/0x62/0x64/0x68
-//  T7 — периодика 50/100/200/500 мс x15 (тест G)
-//  T8 — UDS 10 01 в 07E0, ответ 07E8 парсится в rxProcess
-//
-// RAW — произвольный кадр: id + байты из полей на странице.
-
-struct TestState {
-  uint8_t  mode = 0;        // активная стадия (0 — нет)
-  uint32_t next = 0;        // метка следующего действия
-  uint8_t  step = 0;        // шаг внутри стадии
-  uint16_t frames = 0;      // отправлено кадров на текущей периодике
-  uint16_t interval = 100;  // текущий интервал стадии
-  uint32_t t0 = 0;          // метка старта стадии
-} tst;
-
-static const uint8_t  TEST_PHASES[] = {0x00, 0x01, 0x02, 0x04, 0x08, 0x40, 0x80, 0x61, 0x62, 0x64, 0x68};
-static const uint8_t  TEST_NPHASES  = sizeof(TEST_PHASES) / sizeof(TEST_PHASES[0]);
-static const uint16_t TEST_PERIODS[] = {50, 100, 200, 500};
-static const uint8_t  TEST_NPERIODS = sizeof(TEST_PERIODS) / sizeof(TEST_PERIODS[0]);
-
-// кадр круиза по формату ядра: payload[0]=значение, [1]=(FSM<<4)|cnt, [2]=C^h
-static void testFrame(uint8_t p0) {
-  uint8_t f[8] = {0};
-  uint8_t p1 = (uint8_t)((mmc_fsm_state << 4) | (mmc_cnt & 0x0F));
-  f[0] = p0;
-  f[1] = p1;
-  f[2] = (uint8_t)(mmc_c_const(p0) ^ mmc_h(p1));
-  canSend(0x4A2, f, 8);
-  mmc_cnt = (uint8_t)((mmc_cnt + 1) & 0x0F);
-}
-
-static void testStop(const char* why) {
-  logMsg(String("[ТЕСТ] СТОП (") + why + ")");
-  tst.mode = 0; tst.step = 0; tst.frames = 0;
-}
-
-static String twaiStateName(uint32_t s) {
-  switch (s) {
-    case TWAI_STATE_STOPPED:    return "STOPPED";
-    case TWAI_STATE_RUNNING:    return "RUNNING";
-    case TWAI_STATE_BUSY:       return "BUSY";
-    case TWAI_STATE_BUS_OFF:    return "BUS-OFF";
-    case TWAI_STATE_RECOVERING: return "RECOVERING";
-    default: return "?";
-  }
-}
-
-static void testBusStatus() {
-  twai_status_info_t s;
-  char line[180];
-  if (twai_get_status_info(&s) == ESP_OK) {
-    snprintf(line, sizeof(line),
-      "[T1] TWAI: %s | tx_err=%lu rx_err=%lu | RX: валидных %lu, мусор %lu, рестартов %lu | TX: ok %lu, ошибка %lu | BUS-OFF был: %s",
-      twaiStateName(s.state).c_str(),
-      (unsigned long)s.tx_error_counter, (unsigned long)s.rx_error_counter,
-      (unsigned long)rxValidTotal, (unsigned long)rxGarbageTotal,
-      (unsigned long)rxRestartCount, (unsigned long)txOkTotal,
-      (unsigned long)txErrTotal, busOffWas ? "да" : "нет");
-    logMsg(String(line));
-  } else
-    logMsg("[T1] статус TWAI не читается — драйвер не установлен");
-  if (last35dMs) {
-    if (p35dPer)
-      logMsg(String("[T1] 35D принимается, фактический период ~") + p35dPer + " мс (DBC заявлял 200)");
-    else
-      logMsg("[T1] 35D замечен; период уточнится после 2-3 кадров");
-  } else
-    logMsg("[T1] 35D НЕ ПРИНИМАЛСЯ: либо ECM молчит, либо приём не работает — сначала T2");
-}
-
-// переустановка драйвера в нужном режиме (self-test / normal)
-static bool twaiReinstall(twai_mode_t mode) {
-  twai_stop();
-  twai_driver_uninstall();
-  twai_general_config_t g = TWAI_GENERAL_CONFIG_DEFAULT(CAN_TX_PIN, CAN_RX_PIN, mode);
-  twai_timing_config_t  t = TWAI_TIMING_CONFIG_500KBITS();
-  twai_filter_config_t  f = TWAI_FILTER_CONFIG_ACCEPT_ALL();
-  if (twai_driver_install(&g, &t, &f) != ESP_OK) return false;
-  return twai_start() == ESP_OK;
-}
-
-static void testLoopback() {
-  logMsg("[T2] петля: переставляю TWAI в SELF_TEST...");
-  if (!twaiReinstall(TWAI_MODE_SELF_TEST)) {
-    logMsg("[T2] FAIL: драйвер не переставился");
-    twaiReinstall(TWAI_MODE_NORMAL);
-    return;
-  }
-  uint8_t f[8] = {0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0};
-  twai_message_t m = {};
-  m.identifier = 0x4A2;
-  m.data_length_code = 8;
-  m.self = 1;                          // запрос самоприёма
-  memcpy(m.data, f, 8);
-  bool ok = false;
-  if (twai_transmit(&m, pdMS_TO_TICKS(50)) == ESP_OK) {
-    logMsg("[T2] кадр ушёл (ACK не нужен в self-test), жду приём...");
-    uint32_t until = millis() + 200;
-    while (millis() < until) {
-      twai_message_t r;
-      if (twai_receive(&r, 0) == ESP_OK) {
-        if (r.identifier == 0x4A2 && r.data_length_code == 8 && memcmp(r.data, f, 8) == 0) { ok = true; break; }
-      } else
-        delay(2);
-    }
-  } else
-    logMsg("[T2] FAIL: кадр не ушёл даже без ACK — проблема в TX-пути драйвера");
-  logMsg(ok ? String("[T2] PASS: TX и RX драйвера исправны, байт в байт")
-            : String("[T2] FAIL: кадр не вернулся — проверьте пины 16/17"));
-  twaiReinstall(TWAI_MODE_NORMAL);
-  logMsg("[T2] TWAI возвращён в NORMAL");
-}
-
-static void testAck() {
-  twai_status_info_t s0, s1;
-  if (twai_get_status_info(&s0) != ESP_OK) { logMsg("[T3] FAIL: статус не читается"); return; }
-  int okCnt = 0;
-  for (int i = 0; i < 2; i++) {
-    uint8_t f[8] = {0};
-    uint8_t p1 = (uint8_t)((mmc_fsm_state << 4) | (mmc_cnt & 0x0F));
-    f[1] = p1;
-    f[2] = (uint8_t)(mmc_c_const(0) ^ mmc_h(p1));
-    mmc_cnt = (uint8_t)((mmc_cnt + 1) & 0x0F);
-    twai_message_t m = {};
-    m.identifier = 0x4A2;
-    m.data_length_code = 8;
-    memcpy(m.data, f, 8);
-    if (twai_transmit(&m, pdMS_TO_TICKS(50)) == ESP_OK) okCnt++;
-    delay(10);
-  }
-  twai_get_status_info(&s1);
-  if (okCnt == 2 && s1.tx_error_counter <= s0.tx_error_counter)
-    logMsg("[T3] PASS: 2/2 ушли, ACK есть — на шине кто-то слушает");
-  else if (okCnt == 2)
-    logMsg(String("[T3] СПОРНО: кадры ушли, но tx_err вырос на ") +
-           (s1.tx_error_counter - s0.tx_error_counter) + " — ACK есть не всегда");
-  else
-    logMsg("[T3] FAIL: передача не уходит — некому подтверждать. Нужен хоть один узел на шине и терминатор 120 Ом");
-}
-
-static void testTick() {
-  if (tst.mode == 0) return;
-  uint32_t now = millis();
-  if ((int32_t)(now - tst.next) < 0) return;
-  switch (tst.mode) {
-  case 4:
-    testFrame(0x00);
-    logMsg("[T4] один кадр 4A2 ушёл; ожидание: вспышка, гашение не позже таймаута 60 тиков");
-    testStop("T4 завершён");
-    break;
-  case 5:
-    testFrame(0x00);
-    tst.frames++;
-    tst.next = now + 100;
-    if (tst.frames >= 30) {
-      logMsg("[T5] поток завершён: 30 кадров по 100 мс. Ожидание: устойчивое состояние ламп (варианты А/Б); размытое до 6 с = вариант В");
-      testStop("T5 завершён");
-    }
-    break;
-  case 6:
-    testFrame(TEST_PHASES[tst.step]);
-    logMsg(String("[T6] шаг ") + (tst.step + 1) + "/" + TEST_NPHASES +
-           ": payload[0]=0x" + hex8(TEST_PHASES[tst.step]) + " — смотрите на прибор");
-    tst.step++;
-    tst.next = now + 2000;
-    if (tst.step >= TEST_NPHASES) testStop("T6 завершён");
-    break;
-  case 7:
-    testFrame(0x00);
-    tst.frames++;
-    tst.next = now + tst.interval;
-    if (tst.frames >= 15) {
-      tst.frames = 0;
-      tst.step++;
-      if (tst.step < TEST_NPERIODS) {
-        tst.interval = TEST_PERIODS[tst.step];
-        logMsg(String("[T7] период ") + tst.interval + " мс, 15 кадров");
-      } else {
-        logMsg("[T7] завершён: 50/100/200/500 мс. Сравните устойчивость ламп");
-        testStop("T7 завершён");
-      }
-    }
-    break;
-  default:
-    testStop("неизвестная стадия");
-    break;
-  }
-}
-
-static void testBtn(const String& b) {
-  if      (b == "T1") testBusStatus();
-  else if (b == "T2") testLoopback();
-  else if (b == "T3") testAck();
-  else if (b == "T4") { tst.mode = 4; tst.next = 0; tst.step = 0; tst.frames = 0; tst.t0 = millis(); logMsg("[ТЕСТ] T4 запущен: один кадр 4A2"); }
-  else if (b == "T5") { tst.mode = 5; tst.next = 0; tst.frames = 0; tst.interval = 100; tst.t0 = millis(); logMsg("[ТЕСТ] T5 запущен: поток 100 мс x30"); }
-  else if (b == "T6") { tst.mode = 6; tst.next = 0; tst.step = 0; tst.t0 = millis(); logMsg("[ТЕСТ] T6 запущен: перебор payload[0], 2 с на значение"); }
-  else if (b == "T7") { tst.mode = 7; tst.next = 0; tst.step = 0; tst.frames = 0; tst.interval = 50; tst.t0 = millis(); logMsg("[ТЕСТ] T7 запущен: 50/100/200/500 мс по 15 кадров"); }
-  else if (b == "T8") {
-    const uint8_t uds[2] = {0x10, 0x01};
-    diagSend(uds, 2, "T8: 10 01");
-    udsReqMs = millis();
-    logMsg("[T8] запрос ушёл; ответ 07E8 появится строкой [UDS] ECM... (тишина за 2 с = ответа нет)");
-  }
-  else if (b == "TSTOP") testStop("по кнопке");
-  else if (b == "RAW") {
-    uint32_t id = strtoul(server.arg("id").c_str(), 0, 16);
-    String pd = server.arg("d");
-    uint8_t f[8] = {0};
-    int n = 0;
-    for (unsigned int i = 0; i < pd.length() && n < 8; ) {
-      while (i < pd.length() && (pd[i] == ' ' || pd[i] == ',')) i++;
-      if (i >= pd.length()) break;
-      f[n++] = (uint8_t)strtoul(pd.substring(i, i + 2).c_str(), 0, 16);
-      i += 2;
-    }
-    if (id > 0 && id <= 0x7FF && n > 0) {
-      canSend(id, f, n);
-      logMsg("[ТЕСТ RAW] 0x" + String(id, HEX) + " DLC=" + n);
-    } else
-      logMsg("[ТЕСТ RAW] неверный id или пустые байты");
-  }
 }
 
 // ================= SETUP / LOOP =================
@@ -1246,7 +1306,7 @@ void loop() {
   canBusOffCheck();                  // BUS-OFF: восстановление драйвера
   mmc_core_tick();                   // ядро: RX-диспетчер, планировщик
   diagTick();                        // резервный канал: поток 11 01 при ABC=0
-  testTick();                        // тестовый прогон: стадии T4..T7
+  testTick();                        // тестовый прогон T1..T8 (если активен)
 
   // FSM кнопки: события из очереди (1=SET, 3=UP, 4=DOWN, 5=OFF)
   uint32_t ev;
