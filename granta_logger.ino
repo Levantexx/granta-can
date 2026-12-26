@@ -1,3 +1,4 @@
+
 /* КРУИЗ ГРАНТА v2.2 ТЕСТ — один файл, ESP32-S3, TWAI 500 кбит/с */
 #include <Arduino.h>
 #include <WiFi.h>
@@ -125,11 +126,11 @@ static void mmc_scheduler_step(void) {
   if (now - mmc_sched_last_token >= 100) {
     mmc_sched_last_token = now;
     if (G.abc != 0) {
-      uint8_t frame = {0};
+      uint8_t frame[8] = {0};
       uint8_t p1 = (uint8_t)((mmc_fsm_state << 4) | (mmc_cnt & 0x0F));
-      frame = G.ad8;
-      frame = p1;
-      frame = (uint8_t)(mmc_c_const(G.ad8) ^ mmc_h(p1));
+      frame[0] = G.ad8;
+      frame[1] = p1;
+      frame[2] = (uint8_t)(mmc_c_const(G.ad8) ^ mmc_h(p1));
       mmc_tx(0x4A2, frame, 8);
       mmc_cnt = (uint8_t)((mmc_cnt + 1) & 0x0F);
       G.ad8 = 0;
@@ -144,7 +145,7 @@ static void mmc_rx_dispatch(void) {
   if (id == 0x035D && len >= 5) {
     if (data[4] != G.ada) { G.ada = data[4]; mmc_post_event(0x035D); }
   } else if (id == 0x4A2 && len >= 3) {
-    uint8_t p1 = data, p2 = data & 0x0F;
+    uint8_t p1 = data[1], p2 = data[1] & 0x0F;
     if (p1 != rxLastP1 || p2 != rxLastP2) {
       rxLastP1 = p1; rxLastP2 = p2;
       if (G.abc != 0) { G.abc = 0; logMsg("RX 4A2: кнопки руля — ABC=0"); }
@@ -168,7 +169,7 @@ uint8_t udsResp[8] = {0};
 uint8_t udsRespLen = 0;
 uint32_t udsRespCount = 0;
 
-String hex8(uint8_t b) { char buf; sprintf(buf, "%02X", b); return String(buf); }
+String hex8(uint8_t b) { char buf[4]; sprintf(buf, "%02X", b); return String(buf); }
 
 bool canSend(uint32_t id, const uint8_t *d, uint8_t len) {
   if (len == 0) return false;
@@ -185,9 +186,11 @@ uint32_t diagRstLast = 0;
 bool diagSessionSent = false;
 
 static void diagSend(const uint8_t *uds, uint8_t n, const char *tag) {
-  uint8_t f = {0xAA}; f = n; memcpy(&f, uds, n);
+  uint8_t f[8] = {0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA};
+  f[0] = n; memcpy(&f[1], uds, n);
   canSend(MMC_CAN_ID_DIAG, f, 8);
-  char line; snprintf(line, sizeof(line), "[UDS] %s: %02X %02X %02X %02X %02X", tag, uds, uds, uds, uds, uds);
+  char line[64];
+  snprintf(line, sizeof(line), "[UDS] %s: %02X %02X %02X %02X %02X", tag, uds[0], uds[1], uds[2], uds[3], uds[4]);
   logMsg(String(line));
 }
 static void diagSessionOn(void) { if (diagSessionSent) return; const uint8_t u[] = {0x10, 0x01}; diagSend(u, 2, "10 01"); diagSessionSent = true; }
@@ -198,13 +201,13 @@ static void diagTick(void) { if (!diagRstStream || G.abc != 0) return; if (milli
 bool mmc_tx(uint32_t id, const uint8_t *data, uint8_t len) { if (len == 0) return false; return canSend(id, data, len); }
 bool mmc_rx(uint32_t *id, uint8_t *len, uint8_t *data) { return rxQPop(*id, *len, data); }
 void mmc_post_event(uint32_t arg) {
-  char line;
+  char line[96];
   snprintf(line, sizeof(line), "%lu [FSM] arg=%lu fsm=%u ad8=%02X abc=%u", (unsigned long)millis(), (unsigned long)arg, (unsigned)mmc_fsm_state, (unsigned)(G.ad8 & 0xFF), (unsigned)G.abc);
   ramLogPush(String(line)); fileLogAppend(String(line));
 }
 
 void lampUpdate(const uint8_t *d) {
-  uint8_t b = d;
+  uint8_t b = d[4];
   st.canSeen = true;
   st.lampCc = (b & 0x01) ? 3 : ((b & 0x40) ? 1 : 0);
   st.ccBlink = (b & 0x02) != 0;
@@ -224,7 +227,7 @@ void rxProcess(const twai_message_t &rx) {
     if (last35dMs != 0) { uint32_t dt = now - last35dMs; if (dt < 2000) st.p35d = st.p35d ? (st.p35d * 7 + dt) / 8 : dt; }
     last35dMs = now; lampUpdate(rx.data);
   } else if (rx.identifier == ID_SPEED && rx.data_length_code >= 4) {
-    st.speed = ((rx.data << 8) | rx.data) / 100;
+    st.speed = ((rx.data[1] << 8) | rx.data[2]) / 100;
   }
   if (rx.identifier == ID_DIAG_RESP && rx.data_length_code >= 1) {
     udsRespLen = rx.data_length_code; memcpy(udsResp, rx.data, udsRespLen); udsRespCount++;
@@ -271,13 +274,13 @@ void logStartRecording() { LittleFS.remove(LOG_PATH); File f = LittleFS.open(LOG
 void logStopRecording() { flushLog(); if (logFile) logFile.close(); st.recording = false; }
 void fileLogAppend(const String &line) { if (!st.recording) return; flushBuf += line; flushBuf += "\n"; if (flushBuf.length() >= FLUSH_SIZE || millis() - lastFlush >= FLUSH_INTERVAL) flushLog(); if (recBytes > LOG_MAX_BYTES) { logStopRecording(); st.lastErr = "Журнал заполнен"; } }
 void logFrame(const char *tag, uint32_t id, const uint8_t *d, uint8_t len) {
-  char line;
+  char line[96];
   int pos = snprintf(line, sizeof(line), "%lu [%s] %03X:", (unsigned long)millis(), tag, (unsigned)id);
   for (uint8_t i = 0; i < len && pos < (int)sizeof(line) - 4; i++) pos += snprintf(line + pos, sizeof(line) - pos, " %02X", d[i]);
   ramLogPush(String(line)); fileLogAppend(String(line));
 }
 void logMsg(const String &msg) {
-  char line;
+  char line[160];
   snprintf(line, sizeof(line), "%lu === %s ===", (unsigned long)millis(), msg.c_str());
   ramLogPush(String(line)); fileLogAppend(String(line));
 }
@@ -361,7 +364,7 @@ void testTick() {
     else { testLog("T5 завершён"); tst.stat = "T5 PASS"; tst.stage = TST_T6; tst.step = 0; tst.idx = 0; tst.tNext = millis() + 1000; } break;
   }
   case TST_T6: {
-    if (tst.idx < (int)(sizeof(T6_VARIANTS) / sizeof(T6_VARIANTS))) {
+    if (tst.idx < (int)(sizeof(T6_VARIANTS) / sizeof(T6_VARIANTS[0]))) {
       uint8_t v = T6_VARIANTS[tst.idx];
       buildSpecFrame(v, (uint8_t)(tst.idx & 0x0F), f);
       canSend(0x4A2, f, 8);
@@ -377,18 +380,18 @@ void testTick() {
   case TST_T8: {
     if (tst.step == 0) {
       tst.step = 1; tst.tMark = udsRespCount;
-      uint8_t f[8];
-      for (int i = 0; i < 8; i++) f[i] = 0xAA;
-      f[0] = 2;
-      memcpy(f + 1, (uint8_t[]){0x10, 0x01}, 2);
-      canSend(0x7E0, f, 8);
+      uint8_t f8[8];
+      for (int i = 0; i < 8; i++) f8[i] = 0xAA;
+      f8[0] = 2;
+      memcpy(f8 + 1, (const uint8_t[]){0x10, 0x01}, 2);
+      canSend(0x7E0, f8, 8);
       testLog("T8: 10 01 -> жду 7E8"); tst.tNext = millis() + 2000; tst.stat = "жду";
     } else {
       if (udsRespCount != tst.tMark) {
         String rp = "ответ 7E8:";
         for (int i = 0; i < udsRespLen; i++) rp += " " + hex8(udsResp[i]);
-        if (udsResp == 0x50) rp += " -> positive";
-        else if (udsResp == 0x7F) rp += String(" -> NRC 0x") + hex8(udsRespLen >= 4 ? udsResp : 0x00);
+        if (udsResp[1] == 0x50) rp += " -> positive";
+        else if (udsResp[1] == 0x7F) rp += String(" -> NRC 0x") + hex8(udsRespLen >= 4 ? udsResp[3] : 0x00);
         else rp += " -> нестандарт";
         testLog(rp); tst.stat = "T8 ответ";
       } else { testLog("T8: ответа нет"); tst.stat = "T8 тишина"; }
@@ -425,7 +428,7 @@ const char *P9 = "<div class=\"card\"><h2>Журнал CAN</h2><div class=\"row\
 const char *P10 = "<div class=\"card\"><h2>RAW TX</h2><div class=\"row\"><input id=\"rawid\" size=\"6\" placeholder=\"4A2\"><input id=\"rawd\" size=\"26\" placeholder=\"00 00 00 00 00 00 00 00\"><button class=\"act\" onclick=\"rawTx()\">ОТПРАВИТЬ</button></div><div class=\"sub\">ID и байты — hex, до 8. Минуя ядро.</div></div>";
 const char *P11 = "<div class=\"card\"><h2>OTA</h2><form method=\"POST\" action=\"/ota\" enctype=\"multipart/form-data\" class=\"row\"><input type=\"file\" name=\"firmware\" accept=\".bin\"><button type=\"submit\" class=\"act\">ПРОШИТЬ</button></form></div>";
 const char *P12 = "<div class=\"card\"><h2>Сверка с DLL</h2><div class=\"status\"><span>fsmc: <b id=\"fsmc\">0</b></span><span>ad8: <b id=\"ad8\">0x0</b></span><span>p1: <b id=\"p1\">0x00</b></span><span>cnt: <b id=\"cnt\">0</b></span><span>ada: <b id=\"ada\">0x00</b></span><span>abc: <b id=\"abc\">0</b></span></div><div class=\"sub\">fsmc — FSM; p1 — payload[1] 4A2; cnt — мл. ниббл; ada — байт 4 кадра 35D; ad8 — аккумулятор.</div></div>";
-const char *P13 = "<script>var flt='all', lastTail=''; function b(x){fetch('/btn?b='+x).then(r=>r.json()).then(refresh)} function rec(x){fetch('/rec?act='+x).then(r=>r.json()).then(refresh)} function setFlt(x){flt=x;['all','4a2','35d'].forEach(function(k){var id=(k=='all'?'fAll':'f'+k);document.getElementById(id).className=(flt==k?'act':'')});applyLog()} function applyLog(){var out='',ls=lastTail.split('\\\\n');for(var i=0;i<ls.length;i++){var L=ls[i];if(!L)continue;var show=(flt=='all');if(!show){if(flt=='4a2')show=L.indexOf('4A2:')>=0;else if(flt=='35d')show=L.indexOf('35D:')>=0;}if(show)out+=L+'\\\\n';}document.getElementById('log').textContent=out;document.getElementById('log').scrollTop=document.getElementById('log').scrollHeight;lastTail=j.tail;applyLog();} function rawTx(){var id=document.getElementById('rawid').value.trim();var d=document.getElementById('rawd').value.trim();fetch('/rawtx?id='+encodeURIComponent(id)+'&d='+encodeURIComponent(d)).then(r=>r.json()).then(refresh).catch(function(){});} function refresh(j){document.getElementById('sess').textContent=j.can?'есть':'--';document.getElementById('spd').textContent=j.spd;document.getElementById('rxv').textContent=j.rxv;document.getElementById('rxg').textContent=j.rxg;document.getElementById('rxr').textContent=j.rxr;var eC=document.getElementById('lampCc');eC.className='lamp'+(j.cc==1?' yel':j.cc==3?' grn':'')+(j.ccb?' blink':'');document.getElementById('lampQ').style.opacity=1;document.getElementById('lblCc').textContent=j.cc==3?'круиз: активен':j.cc==1?'круиз: включен':'круиз-контроль';document.getElementById('fsmc').textContent=j.fsmc;document.getElementById('p1').textContent=j.p1;document.getElementById('cnt').textContent=j.cnt;document.getElementById('ada').textContent=j.ada;document.getElementById('ad8').textContent=j.ad8;document.getElementById('abc').textContent=j.abc;document.getElementById('err').textContent=j.err;document.getElementById('recs').textContent=j.rec?'ЗАПИСЬ':'ВЫКЛ';document.getElementById('mode').textContent=j.mode?'ПОЛНЫЙ ДАМП':'ТОЛЬКО КРУИЗ';document.getElementById('mFull').className=j.mode?'act':'';document.getElementById('mCr').className=j.mode?'':'act';document.getElementById('mem').textContent=j.mem;document.getElementById('memt').textContent=j.memt;document.getElementById('btnRst').className=j.rst?'act':'';document.getElementById('txo').textContent=j.txo;document.getElementById('txe').textContent=j.txe;document.getElementById('p35d').textContent=j.p35d?j.p35d+' мс':'--';document.getElementById('tsn').textContent=j.tsn;document.getElementById('tst').textContent=j.tst;lastTail=j.tail;applyLog();} setInterval(function(){fetch('/api').then(r=>r.json()).then(refresh).catch(function(){})},1000);fetch('/api').then(r=>r.json()).then(refresh);</script></body></html>";
+const char *P13 = "<script>var flt='all', lastTail=''; function b(x){fetch('/btn?b='+x).then(r=>r.json()).then(refresh)} function rec(x){fetch('/rec?act='+x).then(r=>r.json()).then(refresh)} function setFlt(x){flt=x;['all','4a2','35d'].forEach(function(k){var id=(k=='all'?'fAll':'f'+k);document.getElementById(id).className=(flt==k?'act':'')});applyLog()} function applyLog(){var out='',ls=lastTail.split('\\\\n');for(var i=0;i<ls.length;i++){var L=ls[i];if(!L)continue;var show=(flt=='all');if(!show){if(flt=='4a2')show=L.indexOf('4A2:')>=0;else if(flt=='35d')show=L.indexOf('35D:')>=0;}if(show)out+=L+'\\n';}document.getElementById('log').textContent=out;document.getElementById('log').scrollTop=document.getElementById('log').scrollHeight;} function rawTx(){var id=document.getElementById('rawid').value.trim();var d=document.getElementById('rawd').value.trim();fetch('/rawtx?id='+encodeURIComponent(id)+'&d='+encodeURIComponent(d)).then(r=>r.json()).then(refresh).catch(function(){});} function refresh(j){document.getElementById('sess').textContent=j.can?'есть':'--';document.getElementById('spd').textContent=j.spd;document.getElementById('rxv').textContent=j.rxv;document.getElementById('rxg').textContent=j.rxg;document.getElementById('rxr').textContent=j.rxr;var eC=document.getElementById('lampCc');eC.className='lamp'+(j.cc==1?' yel':j.cc==3?' grn':'')+(j.ccb?' blink':'');document.getElementById('lampQ').style.opacity=1;document.getElementById('lblCc').textContent=j.cc==3?'круиз: активен':j.cc==1?'круиз: включен':'круиз-контроль';document.getElementById('fsmc').textContent=j.fsmc;document.getElementById('p1').textContent=j.p1;document.getElementById('cnt').textContent=j.cnt;document.getElementById('ada').textContent=j.ada;document.getElementById('ad8').textContent=j.ad8;document.getElementById('abc').textContent=j.abc;document.getElementById('err').textContent=j.err;document.getElementById('recs').textContent=j.rec?'ЗАПИСЬ':'ВЫКЛ';document.getElementById('mode').textContent=j.mode?'ПОЛНЫЙ ДАМП':'ТОЛЬКО КРУИЗ';document.getElementById('mFull').className=j.mode?'act':'';document.getElementById('mCr').className=j.mode?'':'act';document.getElementById('mem').textContent=j.mem;document.getElementById('memt').textContent=j.memt;document.getElementById('btnRst').className=j.rst?'act':'';document.getElementById('txo').textContent=j.txo;document.getElementById('txe').textContent=j.txe;document.getElementById('p35d').textContent=j.p35d?j.p35d+' мс':'--';document.getElementById('tsn').textContent=j.tsn;document.getElementById('tst').textContent=j.tst;lastTail=j.tail;applyLog();} setInterval(function(){fetch('/api').then(r=>r.json()).then(refresh).catch(function(){})},1000);fetch('/api').then(r=>r.json()).then(refresh);</script></body></html>";
 
 void buildApi(String &out) {
   uint32_t total = LittleFS.totalBytes() / 1024;
