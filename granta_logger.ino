@@ -678,7 +678,10 @@ static void testTick() {
   case TST_T1: {   // статус шины, счётчики, фактический период 35D
     twai_status_info_t s;
     if (twai_get_status_info(&s) == ESP_OK) {
-      testLog(String("состояние=") + twaiStateName(s.state) + " txErr=" + s.tx_error_counter + " rxErr=" + s.rx_error_counter + " txLost=" + s.tx_failed_count + " rxLost=" + s.rx_lost_count + " txOk=" + st.txOk + " txFail=" + st.txErr);
+      testLog(String("состояние=") + twaiStateName(s.state) +
+              " txErr=" + s.tx_error_counter + " rxErr=" + s.rx_error_counter +
+              " txLost=" + s.tx_failed_count + " rxLost=" + s.rx_lost_count +
+              " txOk=" + st.txOk + " txFail=" + st.txErr);
     } else testLog("не удалось получить статус TWAI");
     testLog(String("35D: ") + (st.p35d ? (String("период=") + st.p35d + " мс (EMA)") : String("период не измерен")) +
             (st.canSeen ? " — принимается" : " — НЕ виден"));
@@ -771,10 +774,19 @@ static void testTick() {
       uint8_t v = T6_VARIANTS[tst.idx];
       buildSpecFrame(v, (uint8_t)(tst.idx & 0x0F), f);
       canSend(MMC_CAN_ID_CRUISE, f, 8);
-      testLog(String("payload[0]=0x") + hex8(v) + " — наблюдайте лампы 2 с");
-      tst.idx++;
-      tst.tNext = millis() + 2000;
-      tst.stat = String("T6 0x") + hex8(v);
+     
+      
+
+testLog(String("состояние=")   , twaiStateName(s.state)
+       , " txErr="   , s.tx_error_counter
+       , " rxErr="   , s.rx_error_counter
+       , " txLost="   , s.tx_failed_count
+       , " arbLost="   , s.arb_lost_count  // ← исправлено здесь
+       , " txOk="   , st.txOk
+       , " txFail="   , st.txErr);
+
+
+      
     } else {
       testLog("T6 завершён: какие значения payload[0] дали какие лампы — сверяем с прошивкой");
       tst.stage = TST_T7; tst.step = 0; tst.idx = 0; tst.tNext = millis() + 500;
