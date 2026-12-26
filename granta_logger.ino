@@ -492,15 +492,14 @@ void handleRawTx() {
   String j; buildApi(j); server.send(200, "application/json; charset=utf-8", j);
 }
 
-void handleRawTx() {
-  String idS = server.arg("id"); String dS = server.arg("d");
-  uint32_t id = (uint32_t)strtoul(idS.c_str(), NULL, 16);
-  uint8_t d = {0}; uint8_t len = 0; int pos = 0;
-  while (len < 8 && pos < (int)dS.length()) { while (pos < (int)dS.length() && dS.charAt(pos) == ' ') pos++; if (pos >= (int)dS.length()) break; String tok = dS.substring(pos, pos + 2); d[len++] = (uint8_t)strtoul(tok.c_str(), NULL, 16); pos += 2; }
-  if (id >= 0x100 && id <= 0x7FF && len > 0) { if (canSend(id, d, len)) logMsg(String("[RAW] отправлен ") + idS); else st.lastErr = "RAW: ошибка"; } else { st.lastErr = "RAW: плохой ID или длина"; logMsg("[RAW] отклонено"); }
-  String j; buildApi(j); server.send(200, "application/json; charset=utf-8", j);
+void handleLogDownload() {
+  logStopRecording();
+  if (!LittleFS.exists(LOG_PATH)) { server.send(200, "text/plain", "журнал пуст"); return; }
+  File f = LittleFS.open(LOG_PATH, "r");
+  server.sendHeader("Content-Disposition", "attachment; filename=\"mmc_log.txt\"");
+  server.streamFile(f, "application/octet-stream");
+  f.close();
 }
-
 
 void handleOtaGet() {
   server.send(200, "text/html; charset=utf-8", "<!DOCTYPE html><html><head><meta charset='utf-8'><title>OTA</title></head><body style='background:#111;color:#ddd'><h2>OTA</h2><form method='POST' action='/ota' enctype='multipart/form-data'><input type='file' name='firmware' accept='.bin'><br><br><button type='submit' style='padding:12px 24px'>ПРОШИТЬ</button></form><p><a href='/' style='color:#6cf'>назад</a></p></body></html>");
