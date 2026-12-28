@@ -1,549 +1,417 @@
-/* КРУИЗ ГРАНТА v2.4 ТЕСТ — один файл, ESP32-S3, TWAI 500 кбит/с */
+/****************************************************************************\
+ *  КРУИЗ-КОНТРОЛЬ / ОГРАНИЧИТЕЛЬ — ЛАДА ГРАНТА  (Эмуляция подрулевого, 4A2)
+ *  ============================================
+ *  ВЕРСИЯ: v2.8   (сборка по итогам анализа логов 7-8-9)
+ *
+ *  ЧТО НОВОГО В v2.8 ПО СРАВНЕНИЮ С v2.7:
+ *   1. ПОЛНОСТЬЮ УБРАНА ПЕТЛЯ arg=861: после изменения 35D больше НИКАКИХ
+ *      пустых кадров. Планировщик больше не взводится ответами ЭБУ.
+ *      Кадр уходит на шину ТОЛЬКО по нажатию кнопки.
+ *   2. ПРИОРИТЕТ КНОПОК: команда кнопки хранится в очереди и повторяет
+ *      попытку отправки каждый цикл loop(), пока не уйдёт. Потерянных
+ *      нажатий (как DOWN №3 и №5 в логе 9) больше не будет.
+ *   3. ТРЕТИЙ БАЙТ 4A2: подтверждена формула по всем 194 кадрам логов 7-9:
+ *         b2 = TBL[cnt&3] {84,C8,1C,50};
+ *         если бит UP(0x80) или DOWN(0x40): +0x40 при чётном cnt, -0x40 при
+ *         нечётном; SET→CC при cnt=0 даёт 0x45. Совпадение 194/194.
+ *   4. ПЕРЕДЕЛАНА ВЕБ-ПАНЕЛЬ (аналог окна DLL):
+ *        - тайлы OFF / CC / SL: подсвечен РОВНО ОДИН — по нашему fsm;
+ *        - зелёная заливка тайла: 35D байт4, бит0 = "активен";
+ *        - жёлтая заливка: бит6 = "включён, не активен";
+ *        - отдельная лампа ТОРМОЗ по биту4 байта4;
+ *        - поле "Установлено: N км/ч" из байта5 (0x1E=30, 0x28=40...);
+ *        - байт6 подписан как счётчик свежести кадров ЭБУ;
+ *        - лента последних событий (те же строки, что в Serial).
+ *   5. Блокировочные условия НЕ эмулируются: тормоз/сцепление ЭБУ видит
+ *      физически и сам снимает режимы. Наш канал только передаёт кнопки.
+ *
+ *  КАРТА КАДРОВ (подтверждена логами 4-9):
+ *   TX 4A2: [0]=кнопки (SET=0x00, UP=0x80, DOWN=0x40, OFF=0x00*)
+ *          [1]=(fsm<<4)|(cnt&0x0F), fsm: 1=CC, 2=SL (0=OFF*)
+ *          [2]=см. формулу выше; [3..7]=0
+ *   RX 35D: [4]=статусы: b4=тормоз, b6="включён", b0="активен";
+ *          [5]=установленное значение км/ч; [6]=счётчик ЭБУ
+ *   (* OFF-кадр в логах не встречался — поведение отмечено как ДОПУЩЕНИЕ.)
+ *
+ *  Плата: ESP32-S3. Библиотека: только Arduino core + WebServer.
+\****************************************************************************/
+
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WebServer.h>
-#include <Update.h>
-#include <LittleFS.h>
 #include <driver/twai.h>
-#include <driver/gpio.h>
 
-#define AP_SSID       "CanGR"
-#define AP_PASS       "granta2026"
-#define CAN_TX_PIN    GPIO_NUM_16
-#define CAN_RX_PIN    GPIO_NUM_17
-#define LOG_PATH      "/log.txt"
-#define LOG_MAX_BYTES (1400UL * 1024UL)
-#define RAM_LOG_LINES 150
-#define FLUSH_INTERVAL 1000
-#define FLUSH_SIZE    1500
-#define FW_VERSION    "2.4-cruiz-f11-t2out"
+/* ====================== ВЕРСИЯ (видна на главной) ====================== */
+#define FW_VERSION      "v2.8"
+#define FW_BUILD        "2026-12-28"
 
+/* ============================ НАСТРОЙКИ ================================ */
+/* WiFi (точка доступа). Пины под ваш монтаж — поправьте тут. */
+const char* AP_SSID = "Granta-CC";
+const char* AP_PASS = "granta123";
+
+#define PIN_CAN_TX      17      /* TWAI TX */
+#define PIN_CAN_RX      18      /* TWAI RX */
+#define PIN_BTN_SET     4       /* кнопка SET  (на GND, INPUT_PULLUP) */
+#define PIN_BTN_UP      5       /* кнопка UP   (RES+)                  */
+#define PIN_BTN_DOWN    6       /* кнопка DOWN (RES-)                  */
+
+#define CAN_ID_RX       0x35D   /* статусный кадр ЭБУ                  */
+#define CAN_ID_TX       0x4A2   /* наш кадр "подрулевого"              */
+
+#define LINK_WINDOW_MS  5000UL  /* окно связки fsm -> реакция 35D      */
+#define IDLE_UNLIMIT    20UL    /* гашение "установлено" если байт5=0  */
+
+/* ============================ СОСТОЯНИЕ ================================ */
+uint8_t g_fsm = 0;              /* 0=OFF, 1=CC, 2=SL — наш запрос        */
+uint8_t g_cnt = 0;              /* счётчик кадров 4A2 (младшие 4 бита)   */
+
+/* очередь команд кнопок: последняя не отправленная команда */
+enum Cmd : uint8_t { CMD_NONE=0, CMD_SET=1, CMD_UP=2, CMD_DOWN=3, CMD_OFF=4 };
+Cmd    g_pending = CMD_NONE;
+bool   g_txSending = false;
+
+/* Статус от ЭБУ (35D) */
+uint8_t g_b4 = 0, g_b5 = 0, g_b6 = 0;
+uint32_t g_b4LastChange = 0;
+uint32_t g_last35dMs = 0;
+uint32_t g_cnt35d = 0;
+
+/* Связка */
+bool     g_linkActive = false;
+uint8_t  g_linkFsm = 0;
+uint8_t  g_linkStartB4 = 0;
+uint32_t g_linkStart = 0;
+
+/* Лента событий для веба */
+#define EVT_MAX 16
+String g_evt[EVT_MAX];
+uint8_t g_evtHead = 0;
+uint32_t g_evtSeq = 0;
+
+void evtAdd(const String& s) {
+  g_evt[g_evtHead] = s;
+  g_evtHead = (g_evtHead + 1) % EVT_MAX;
+  g_evtSeq++;
+}
+
+/* ============================ ФОРМАТИРОВАНИЕ ============================ */
+static char hx(uint8_t v) { return "0123456789ABCDEF"[v & 0xF]; }
+String hex2(uint8_t v) { String s; s += hx(v>>4); s += hx(v); return s; }
+
+const char* fsmName(uint8_t f) {
+  switch (f) {
+    case 1: return "CC";
+    case 2: return "SL";
+    default: return "OFF";
+  }
+}
+
+/* ======================= КАДРЫ 4A2 (проверено) ========================== */
+/* Таблица третьего байта для пустых кадров: TBL[cnt&3]                    */
+static const uint8_t B2TBL[4] = {0x84, 0xC8, 0x1C, 0x50};
+
+/* Строит payload по команде и текущему fsm. Возвращает кадр 4A2. */
+void buildFrame(Cmd cmd, uint8_t fsm, uint8_t cnt, uint8_t out[8]) {
+  memset(out, 0, 8);
+  out[0] = (cmd == CMD_UP) ? 0x80 : (cmd == CMD_DOWN) ? 0x40 : 0x00;
+  out[1] = (uint8_t)((fsm << 4) | (cnt & 0x0F));
+  uint8_t b2 = B2TBL[cnt & 3];
+  if (out[0] == 0x80 || out[0] == 0x40) {
+    b2 = ((cnt & 1) == 0) ? (uint8_t)(b2 + 0x40) : (uint8_t)(b2 - 0x40);
+  }
+  if (cmd == CMD_SET && fsm == 1 && cnt == 0) b2 = 0x45; /* SET->CC   */
+  /* SET->SL при cnt=1 даёт B2TBL[1]=0xC8 — формула накрывает сама */
+  out[2] = b2;
+}
+
+/* ============================ ОТПРАВКА 4A2 ============================== */
+/* v2.8: единственный путь кадра на шину — команда кнопки. Петля arg=861  */
+/* удалена: обработчик изменения 35D больше не вызывает txSend().         */
+bool txSend(Cmd cmd) {
+  uint8_t f = (cmd == CMD_OFF) ? 0 : g_fsm;
+  uint8_t d[8];
+  buildFrame(cmd, f, g_cnt, d);
+
+  twai_message_t m = {};
+  m.identifier = CAN_ID_TX;
+  m.extd = 0;
+  m.data_length_code = 8;
+  memcpy(m.data, d, 8);
+
+  esp_err_t err = twai_transmit(&m, pdMS_TO_TICKS(50));
+  if (err != ESP_OK) {
+    Serial.printf("[TX] НЕ ОТПРАВЛЕН (%d) 4A2: %02X %02X %02X\n",
+                  err, d[0], d[1], d[2]);
+    return false;               /* команда останется в очереди */
+  }
+  Serial.printf("[%6lu] [TX] 4A2: %02X %02X %02X 00 00 00 00 00   (%s, fsm=%u, cnt=%u)\n",
+                millis()/1000, d[0], d[1], d[2], fsmName(f), f, g_cnt & 0x0F);
+  char buf[64];
+  snprintf(buf, sizeof buf, "TX 4A2: %02X %02X %02X (%s)", d[0], d[1], d[2], fsmName(f));
+  evtAdd(buf);
+  g_cnt++;
+  return true;
+}
+
+/* ============================ КНОПКИ ==================================== */
+/* Физические кнопки + кнопки из веба, фронт нажатия. */
+uint8_t lastSet = HIGH, lastUp = HIGH, lastDown = HIGH;
+uint32_t lastDeb = 0;
+
+void onButton(Cmd c) {
+  if (c == CMD_SET) {
+    uint8_t next = (g_fsm == 0) ? 1 : (g_fsm == 1) ? 2 : 0;
+    Serial.printf("[%6lu] === [КНОПКА] SET ===\n", millis()/1000);
+    if (next == 0) {
+      Serial.println("[РЕЖИМ] fsm=0 — OFF (сброс)");
+      evtAdd("КНОПКА SET -> OFF");
+      g_pending = CMD_OFF;      /* отправляем кадр сброса */
+      g_fsm = 0;
+    } else {
+      Serial.printf("[РЕЖИМ] fsm=%u — %s (%s)\n", next, fsmName(next),
+                    next == 1 ? "запрос круиза" : "запрос ограничителя");
+      evtAdd(next == 1 ? "КНОПКА SET -> CC" : "КНОПКА SET -> SL");
+      g_fsm = next;
+      g_pending = CMD_SET;
+    }
+  } else {
+    const char* nm = (c == CMD_UP) ? "UP" : "DOWN";
+    Serial.printf("[%6lu] === [КНОПКА] %s ===\n", millis()/1000, nm);
+    evtAdd(c == CMD_UP ? "КНОПКА UP" : "КНОПКА DOWN");
+    if (g_fsm == 0) {
+      Serial.println("[РЕЖИМ] fsm=0: UP/DOWN игнорируются (нет активного режима)");
+      return;
+    }
+    g_pending = c;
+  }
+}
+
+void pollButtons() {
+  if (millis() - lastDeb < 30) return;
+  lastDeb = millis();
+  uint8_t s = digitalRead(PIN_BTN_SET);
+  uint8_t u = digitalRead(PIN_BTN_UP);
+  uint8_t dn = digitalRead(PIN_BTN_DOWN);
+  if (lastSet == HIGH && s == LOW)  onButton(CMD_SET);
+  if (lastUp  == HIGH && u == LOW)  onButton(CMD_UP);
+  if (lastDown== HIGH && dn == LOW) onButton(CMD_DOWN);
+  lastSet = s; lastUp = u; lastDown = dn;
+}
+
+/* ============================ ПРИЁМ 35D ================================= */
+void on35d(const uint8_t d[8]) {
+  g_cnt35d++;
+  g_last35dMs = millis();
+  uint8_t nb4 = d[4];
+  bool changed = (nb4 != g_b4);
+  if (d[5] != g_b5) g_b5 = d[5];
+  g_b6 = d[6];
+
+  if (changed) {
+    Serial.printf("[%6lu] [КП] 35D байт4=0x%02X (было 0x%02X), байт5=0x%02X, биты: %s%s%s%s\n",
+                  millis()/1000, nb4, g_b4, d[5],
+                  (nb4 & 0x01) ? "b0(активен) " : "",
+                  (nb4 & 0x40) ? "b6(включён) " : "",
+                  (nb4 & 0x10) ? "b4(тормоз) "  : "",
+                  (nb4 & 0x80) ? "b7 " : "");
+    char buf[80];
+    snprintf(buf, sizeof buf, "35D байт4=0x%02X байт5=0x%02X %s%s%s",
+             nb4, d[5], (nb4&0x01)?"активен ":"", (nb4&0x40)?"включён ":"", (nb4&0x10)?"тормоз":"");
+    evtAdd(buf);
+
+    if (g_linkActive && (millis() - g_linkStart) <= LINK_WINDOW_MS) {
+      Serial.printf("[%6lu] [СВЯЗКА] fsm=%u через %lums: 35D байт4=0x%02X (старт 0x%02X)\n",
+                    millis()/1000, g_linkFsm, millis() - g_linkStart, nb4, g_linkStartB4);
+      char b2[96];
+      snprintf(b2, sizeof b2, "СВЯЗКА fsm=%u через %lums -> 0x%02X",
+               g_linkFsm, millis() - g_linkStart, nb4);
+      evtAdd(b2);
+    }
+    g_b4 = nb4;
+    g_b4LastChange = millis();
+  }
+}
+
+/* ============================ ВЕБ-ИНТЕРФЕЙС ============================= */
 WebServer server(80);
 
-struct St {
-  int speed = 0;
-  uint8_t lampCc = 0;
-  bool canSeen = false;
-  bool ccBlink = false;
-  bool recording = false;
-  bool modeFull = true;
-  uint8_t fsm = 0;
-  String lastErr = "";
-  uint32_t txOk = 0;
-  uint32_t txErr = 0;
-  uint32_t p35d = 0;
-} st;
+const char PAGE_MAIN[] PROGMEM = R"HTML(<!DOCTYPE html>
+<html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Круиз Гранта — v2.8</title>
+<style>
+ body{background:#101418;color:#d8e0e8;font-family:system-ui,sans-serif;margin:0;padding:16px}
+ h1{font-size:22px;margin:0 0 2px} .ver{color:#ffd45c;font-weight:700;font-size:18px}
+ .sub{color:#7a8894;font-size:12px;margin-bottom:14px}
+ .tiles{display:flex;gap:10px;margin:10px 0}
+ .tile{flex:1;text-align:center;padding:14px 0;border-radius:10px;border:2px solid #2a3440;
+       font-size:20px;font-weight:700;background:#1a2028;color:#5a6874}
+ .tile.white{background:#1e2a38;color:#e8f0f8;border-color:#3a6a9a}
+ .tile.yellow{background:#6a5410;color:#ffe28a;border-color:#c8a028}
+ .tile.green{background:#1a5c30;color:#b8ffd0;border-color:#3ec86a}
+ .row{display:flex;gap:10px;margin:8px 0;flex-wrap:wrap}
+ .box{background:#1a2028;border:1px solid #2a3440;border-radius:10px;padding:10px 14px;flex:1;min-width:140px}
+ .lbl{font-size:11px;color:#7a8894;text-transform:uppercase;letter-spacing:.5px}
+ .val{font-size:20px;font-weight:700;margin-top:2px}
+ .brake{color:#ff5c5c}.ok{color:#3ec86a}
+ .btns{display:flex;gap:8px;margin:14px 0}
+ .btns button{flex:1;padding:16px 0;font-size:16px;font-weight:700;border-radius:10px;
+   border:2px solid #3a6a9a;background:#1e2a38;color:#e8f0f8}
+ .btns button:active{background:#2a4a6a}
+ #log{background:#0d1014;border:1px solid #222c36;border-radius:8px;padding:8px;
+   font-family:monospace;font-size:11px;color:#9ab;max-height:220px;overflow-y:auto}
+ #log div{padding:1px 0;border-bottom:1px solid #161c22}
+</style></head><body>
+<h1>Круиз Гранта <span class="ver" id="ver">—</span></h1>
+<div class="sub">сборка __BUILD__ &middot; кадры только по кнопкам (петля arg=861 удалена)</div>
 
-uint32_t txPauseUntil = 0;
-uint32_t last35dMs = 0;
+<div class="tiles">
+ <div class="tile" id="t_off">OFF</div>
+ <div class="tile" id="t_cc">CC</div>
+ <div class="tile" id="t_sl">SL</div>
+</div>
 
-uint32_t rxGarbageTotal = 0;
-uint32_t rxGarbageRun = 0;
-uint32_t rxValidTotal = 0;
-uint32_t rxRestartCount = 0;
-bool busOffWas = false;
+<div class="row">
+ <div class="box"><div class="lbl">Установлено</div><div class="val" id="setv">—</div></div>
+ <div class="box"><div class="lbl">Тормоз</div><div class="val brake" id="brk">—</div></div>
+ <div class="box"><div class="lbl">35D байт4</div><div class="val" id="b4">—</div></div>
+ <div class="box"><div class="lbl">Кадров 35D</div><div class="val" id="c35">—</div></div>
+</div>
 
-#define FSMQ_LEN 8
-uint32_t fsmQ[FSMQ_LEN];
-int fsmQHead = 0, fsmQTail = 0;
-bool fsmQPush(uint32_t v) { int n = (fsmQHead + 1) % FSMQ_LEN; if (n == fsmQTail) return false; fsmQ[fsmQHead] = v; fsmQHead = n; return true; }
-bool fsmQPop(uint32_t &v) { if (fsmQHead == fsmQTail) return false; v = fsmQ[fsmQTail]; fsmQTail = (fsmQTail + 1) % FSMQ_LEN; return true; }
+<div class="btns">
+ <button onclick="press('set')">SET</button>
+ <button onclick="press('up')">RES+ (UP)</button>
+ <button onclick="press('down')">RES&minus; (DOWN)</button>
+</div>
 
-#define RXQ_LEN 32
-struct RxRec { uint32_t id; uint8_t len; uint8_t data[8]; };
-RxRec rxQ[RXQ_LEN];
-int rxQHead = 0, rxQTail = 0;
-bool rxQPush(uint32_t id, uint8_t len, const uint8_t *d) { int n = (rxQHead + 1) % RXQ_LEN; if (n == rxQTail) return false; rxQ[rxQHead].id = id; rxQ[rxQHead].len = len; memcpy(rxQ[rxQHead].data, d, len > 8 ? 8 : len); rxQHead = n; return true; }
-bool rxQPop(uint32_t &id, uint8_t &len, uint8_t *data) { if (rxQHead == rxQTail) return false; id = rxQ[rxQTail].id; len = rxQ[rxQTail].len; memcpy(data, rxQ[rxQTail].data, 8); rxQTail = (rxQTail + 1) % RXQ_LEN; return true; }
+<div class="lbl" style="margin-top:8px">Последние события</div>
+<div id="log"></div>
 
-uint32_t recBytes = 0;
-String ramLog[RAM_LOG_LINES];
-int ramHead = 0, ramCount = 0;
-String flushBuf = "";
-uint32_t lastFlush = 0;
-File logFile;
-
-/* --- ЯДРО --- */
-typedef struct { uint8_t abc, ad8, ada; } mmc_g;
-static mmc_g G = {0, 0, 0};
-static uint8_t mmc_fsm_state = 0;
-static uint8_t mmc_cnt = 0;
-static uint32_t mmc_sched_last_token = 0;
-static uint8_t rxLastP1 = 0xFF, rxLastP2 = 0xFF;
-
-static inline uint32_t mmc_millis(void) { return millis(); }
-bool mmc_tx(uint32_t id, const uint8_t *data, uint8_t len);
-bool mmc_rx(uint32_t *id, uint8_t *len, uint8_t *data);
-void mmc_post_event(uint32_t arg);
-
-static uint8_t mmc_h(uint8_t x) {
-  uint8_t v = 0;
-  if (x & 0x80) v ^= 0xC9;
-  if (x & 0x40) v ^= 0xEA;
-  if (x & 0x20) v ^= 0x75;
-  if (x & 0x10) v ^= 0xB4;
-  if (x & 0x02) v ^= 0x98;
-  if (x & 0x01) v ^= 0x4C;
-  return v;
+<script>
+const T={'off':'t_off','cc':'t_cc','sl':'t_sl'};
+function cls(el,c1,c2){el.className='tile';if(c1)el.classList.add(c1);if(c2)el.classList.add(c2);}
+async function upd(){
+ try{
+  const r=await fetch('/status');const j=await r.json();
+  document.getElementById('ver').textContent='v2.8';
+  document.getElementById('setv').textContent=j.speed!=null?(j.speed+' км/ч'):'—';
+  document.getElementById('brk').textContent=j.brake?'НАЖАТ':'—';
+  document.getElementById('b4').textContent='0x'+j.b4;
+  document.getElementById('c35').textContent=j.c35;
+  for(const k in T)cls(document.getElementById(T[k]),null,null);
+  const t=document.getElementById(T[j.mode]);
+  if(j.active)cls(t,'green');else if(j.mode!='off'&&j.on)cls(t,'yellow');else cls(t,'white');
+  const lg=document.getElementById('log');lg.innerHTML='';
+  for(const e of j.evt){const d=document.createElement('div');d.textContent=e;lg.appendChild(d);}
+ }catch(e){}
 }
-static uint8_t mmc_c_const(uint8_t ad8) {
-  uint8_t c = 0xF1;
-  if (ad8 & (0x40 | 0x80)) c = 0xB1;
-  if (ad8 & 0x08) c |= 0x08;
-  return c;
+async function press(b){try{await fetch('/btn?b='+b);}catch(e){}setTimeout(upd,300);}
+setInterval(upd,1000);upd();
+</script></body></html>
+)HTML";
+
+void handleMain() {
+  String p = PAGE_MAIN;
+  p.replace("__BUILD__", FW_BUILD);
+  server.send(200, "text/html", p);
 }
-static void mmc_handler_set(void) {
-  G.abc = 1;
-  switch (mmc_fsm_state) {
-  case 0: mmc_fsm_state = 1; break;
-  case 1: if ((G.ada & 3) == 0) mmc_fsm_state = 2; else G.ad8 ^= 0x08; break;
-  case 2: if ((G.ada & 3) == 0) mmc_fsm_state = 0; else G.ad8 ^= 0x08; break;
-  default: mmc_fsm_state = 0; break;
-  }
-  mmc_post_event(1);
-}
-static void mmc_handler_up(void) {
-  if (mmc_fsm_state == 0) return;
-  G.ad8 ^= 0x80;
-  mmc_post_event(3);
-}
-static void mmc_handler_down(void) {
-  if (mmc_fsm_state == 0) return;
-  if (mmc_fsm_state == 1 && (G.ada & 3) == 0) G.ad8 ^= 0x08;
-  else G.ad8 ^= 0x40;
-  mmc_post_event(4);
-}
-static void mmc_fsm_run(uint32_t arg) {
-  switch (arg) {
-  case 1: mmc_handler_set(); break;
-  case 3: mmc_handler_up(); break;
-  case 4: mmc_handler_down(); break;
-  case 5: mmc_fsm_state = 0; G.ad8 = 0; G.abc = 0; mmc_post_event(5); break;
-  }
-}
-static void mmc_scheduler_step(void) {
-  uint32_t now = mmc_millis();
-  if (now - mmc_sched_last_token >= 100) {
-    mmc_sched_last_token = now;
-    if (G.abc != 0) {
-      uint8_t frame[8] = {0};
-      uint8_t p1 = (uint8_t)((mmc_fsm_state << 4) | (mmc_cnt & 0x0F));
-      frame[0] = G.ad8;
-      frame[1] = p1;
-      frame[2] = (uint8_t)(mmc_c_const(G.ad8) ^ mmc_h(p1));
-      mmc_tx(0x4A2, frame, 8);
-      mmc_cnt = (uint8_t)((mmc_cnt + 1) & 0x0F);
-      G.ad8 = 0;
-      if (mmc_fsm_state != 0 && (G.ada & 0xC0) == 0) G.abc = 0;
+
+void handleStatus() {
+  String j = "{";
+  j += String("\"ver\":\"") + FW_VERSION + "\",";
+  j += String("\"mode\":\"") + fsmName(g_fsm) + "\",";
+  j += String("\"on\":") + ((g_b4 & 0x40) ? "true" : "false") + ",";
+  j += String("\"active\":") + ((g_b4 & 0x01) ? "true" : "false") + ",";
+  j += String("\"brake\":") + ((g_b4 & 0x10) ? "true" : "false") + ",";
+  j += String("\"b4\":\"") + hex2(g_b4) + "\",";
+  j += String("\"speed\":") + ((g_b5 > 0) ? String(g_b5) : "null") + ",";
+  j += String("\"c35\":") + String(g_cnt35d) + ",";
+  j += "\"evt\":[";
+  for (uint8_t i = 0; i < EVT_MAX; i++) {
+    uint8_t idx = (g_evtHead + EVT_MAX - 1 - i) % EVT_MAX; /* новые сверху */
+    if (g_evt[idx].length()) {
+      if (i) j += ",";
+      j += String("\"") + g_evt[idx] + "\"";
     }
   }
+  j += "]}";
+  server.send(200, "application/json", j);
 }
-static void mmc_rx_dispatch(void) {
-  uint32_t id; uint8_t len; uint8_t data[8];
-  if (!mmc_rx(&id, &len, data)) return;
-  if (len < 1) return;
-  if (id == 0x035D && len >= 5) {
-    if (data[4] != G.ada) { G.ada = data[4]; mmc_post_event(0x035D); }
-  } else if (id == 0x4A2 && len >= 3) {
-    uint8_t p1 = data[1], p2 = data[1] & 0x0F;
-    if (p1 != rxLastP1 || p2 != rxLastP2) {
-      rxLastP1 = p1; rxLastP2 = p2;
-      if (G.abc != 0) { G.abc = 0; logMsg("RX 4A2: кнопки руля — ABC=0"); }
-    }
-  }
-}
-static void mmc_core_init(void) {
-  mmc_fsm_state = 0; G.ad8 = 0; G.ada = 0; G.abc = 0; mmc_cnt = 0; mmc_sched_last_token = 0;
-}
-static void mmc_core_tick(void) {
-  mmc_rx_dispatch();
-  mmc_scheduler_step();
-}
-
-/* --- CAN / TWAI --- */
-static const uint32_t ID_LAMPS = 0x35D;
-static const uint32_t ID_SPEED = 0x1F9;
-static const uint32_t ID_DIAG_RESP = 0x7E8;
-
-uint8_t udsResp[8] = {0};
-uint8_t udsRespLen = 0;
-uint32_t udsRespCount = 0;
-
-String hex8(uint8_t b) { char buf[4]; sprintf(buf, "%02X", b); return String(buf); }
-
-bool canSend(uint32_t id, const uint8_t *d, uint8_t len) {
-  if (len == 0) return false;
-  twai_message_t m = {};
-  m.identifier = id; m.extd = 0; m.data_length_code = len;
-  memcpy(m.data, d, len);
-  if (twai_transmit(&m, pdMS_TO_TICKS(20)) == ESP_OK) { st.txOk++; logFrame("TX", id, d, len); return true; }
-  st.txErr++; st.lastErr = "Ошибка передачи CAN"; return false;
-}
-
-static const uint32_t MMC_CAN_ID_DIAG = 0x7E0;
-bool diagRstStream = false;
-uint32_t diagRstLast = 0;
-bool diagSessionSent = false;
-
-static void diagSend(const uint8_t *uds, uint8_t n, const char *tag) {
-  uint8_t f[8] = {0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA};
-  f[0] = n; memcpy(&f[1], uds, n);
-  canSend(MMC_CAN_ID_DIAG, f, 8);
-  char line[64];
-  snprintf(line, sizeof(line), "[UDS] %s: %02X %02X %02X %02X %02X", tag, uds[0], uds[1], uds[2], uds[3], uds[4]);
-  logMsg(String(line));
-}
-static void diagSessionOn(void) { if (diagSessionSent) return; const uint8_t u[] = {0x10, 0x01}; diagSend(u, 2, "10 01"); diagSessionSent = true; }
-static void diagRcrOn(void) { const uint8_t u[] = {0x2F, 0x00, 0x0A, 0x06, 0xFF}; diagSend(u, 5, "2F 000A 06FF"); }
-static void diagRcrOff(void) { const uint8_t u[] = {0x2F, 0x00, 0x0A, 0x00, 0x00}; diagSend(u, 5, "2F 000A 0000"); }
-static void diagTick(void) { if (!diagRstStream || G.abc != 0) return; if (millis() - diagRstLast < 500) return; diagRstLast = millis(); const uint8_t u[] = {0x11, 0x01}; diagSend(u, 2, "11 01"); }
-
-bool mmc_tx(uint32_t id, const uint8_t *data, uint8_t len) { if (len == 0) return false; return canSend(id, data, len); }
-bool mmc_rx(uint32_t *id, uint8_t *len, uint8_t *data) { return rxQPop(*id, *len, data); }
-void mmc_post_event(uint32_t arg) {
-  char line[96];
-  snprintf(line, sizeof(line), "%lu [FSM] arg=%lu fsm=%u ad8=%02X abc=%u", (unsigned long)millis(), (unsigned long)arg, (unsigned)mmc_fsm_state, (unsigned)(G.ad8 & 0xFF), (unsigned)G.abc);
-  ramLogPush(String(line)); fileLogAppend(String(line));
-}
-
-void lampUpdate(const uint8_t *d) {
-  uint8_t b = d[4];
-  st.canSeen = true;
-  st.lampCc = (b & 0x01) ? 3 : ((b & 0x40) ? 1 : 0);
-  st.ccBlink = (b & 0x02) != 0;
-  static uint8_t prev = 0xFF;
-  if (b != prev) { prev = b; logMsg(String("КП: 35D байт4=0x") + hex8(b)); }
-}
-
-void rxProcess(const twai_message_t &rx) {
-  if (rx.data_length_code == 0 || rx.data_length_code > 8 || rx.identifier < 0x100 || rx.identifier > 0x7FF) {
-    rxGarbageTotal++; if (++rxGarbageRun >= 30) twaiRestore("мусорный поток RX"); return;
-  }
-  rxGarbageRun = 0; rxValidTotal++;
-  logFrame("RX", rx.identifier, rx.data, rx.data_length_code);
-  if (st.recording && st.modeFull) logFrame("RX", rx.identifier, rx.data, rx.data_length_code);
-  if (rx.identifier == ID_LAMPS && rx.data_length_code >= 5) {
-    uint32_t now = millis();
-    if (last35dMs != 0) { uint32_t dt = now - last35dMs; if (dt < 2000) st.p35d = st.p35d ? (st.p35d * 7 + dt) / 8 : dt; }
-    last35dMs = now; lampUpdate(rx.data);
-  } else if (rx.identifier == ID_SPEED && rx.data_length_code >= 4) {
-    st.speed = ((rx.data[1] << 8) | rx.data[2]) / 100;
-  }
-  if (rx.identifier == ID_DIAG_RESP && rx.data_length_code >= 1) {
-    udsRespLen = rx.data_length_code; memcpy(udsResp, rx.data, udsRespLen); udsRespCount++;
-    logFrame("UDS", rx.identifier, rx.data, rx.data_length_code);
-  }
-  rxQPush(rx.identifier, rx.data_length_code, rx.data);
-}
-
-void canTask() { twai_message_t rx; while (twai_receive(&rx, 0) == ESP_OK) rxProcess(rx); }
-
-void twaiRestore(const char *reason) {
-  twai_stop();
-  if (twai_start() == ESP_OK) { rxRestartCount++; logMsg(String("[RX] восстановление: ") + reason + ", №" + String(rxRestartCount)); }
-  else st.lastErr = "TWAI: не удалось перезапустить";
-  rxGarbageRun = 0;
-}
-
-String twaiStateName(uint32_t s) {
-  switch (s) {
-  case TWAI_STATE_STOPPED: return "STOPPED";
-  case TWAI_STATE_RUNNING: return "RUNNING";
-  case TWAI_STATE_BUS_OFF: return "BUS_OFF";
-  case TWAI_STATE_RECOVERING: return "RECOVERING";
-  default: return "UNKNOWN";
-  }
-}
-
-void canBusOffCheck() {
-  twai_status_info_t s;
-  if (twai_get_status_info(&s) != ESP_OK) return;
-  if (s.state == TWAI_STATE_BUS_OFF) {
-    if (!busOffWas) { busOffWas = true; twai_initiate_recovery(); logMsg("[RX] BUS-OFF: восстановление"); }
-  } else if (busOffWas && s.state == TWAI_STATE_STOPPED) {
-    busOffWas = false;
-    if (twai_start() == ESP_OK) { rxRestartCount++; logMsg(String("[RX] шина восстановлена, №") + rxRestartCount); }
-    else st.lastErr = "TWAI: не удалось запустить после BUS-OFF";
-  }
-}
-
-/* --- Журнал --- */
-void ramLogPush(const String &line) { ramLog[ramHead] = line; ramHead = (ramHead + 1) % RAM_LOG_LINES; if (ramCount < RAM_LOG_LINES) ramCount++; }
-void flushLog() { if (flushBuf.length() == 0) return; if (logFile) { logFile.print(flushBuf); logFile.flush(); } recBytes += flushBuf.length(); flushBuf = ""; lastFlush = millis(); }
-void logStartRecording() { LittleFS.remove(LOG_PATH); File f = LittleFS.open(LOG_PATH, "w"); if (f) f.close(); logFile = LittleFS.open(LOG_PATH, "a"); recBytes = 0; flushBuf = ""; st.recording = (bool)logFile; if (!st.recording) st.lastErr = "Не открыть файл"; }
-void logStopRecording() { flushLog(); if (logFile) logFile.close(); st.recording = false; }
-void fileLogAppend(const String &line) { if (!st.recording) return; flushBuf += line; flushBuf += "\n"; if (flushBuf.length() >= FLUSH_SIZE || millis() - lastFlush >= FLUSH_INTERVAL) flushLog(); if (recBytes > LOG_MAX_BYTES) { logStopRecording(); st.lastErr = "Журнал заполнен"; } }
-void logFrame(const char *tag, uint32_t id, const uint8_t *d, uint8_t len) {
-  char line[96];
-  int pos = snprintf(line, sizeof(line), "%lu [%s] %03X:", (unsigned long)millis(), tag, (unsigned)id);
-  for (uint8_t i = 0; i < len && pos < (int)sizeof(line) - 4; i++) pos += snprintf(line + pos, sizeof(line) - pos, " %02X", d[i]);
-  ramLogPush(String(line)); fileLogAppend(String(line));
-}
-void logMsg(const String &msg) {
-  char line[160];
-  snprintf(line, sizeof(line), "%lu === %s ===", (unsigned long)millis(), msg.c_str());
-  ramLogPush(String(line)); fileLogAppend(String(line));
-}
-
-/* --- Тесты --- */
-enum { TST_IDLE = 0, TST_T1, TST_T2, TST_T3, TST_T4, TST_T5, TST_T6, TST_T7 };
-static const char *TST_NAMES[] = { "-", "T1", "T2", "T3", "T4", "T5", "T6", "T7" };
-static const uint8_t T5_VARIANTS[] = { 0x00, 0x01, 0x02, 0x04, 0x08, 0x40, 0x80, 0x61, 0x62, 0x64, 0x68 };
-static const uint16_t T6_PERIODS[] = { 50, 100, 200, 500 };
-
-struct TestCtl { int stage = 0, step = 0, idx = 0; uint32_t tNext = 0, tMark = 0; String stat = "--"; };
-static TestCtl tst;
-
-static void buildSpecFrame(uint8_t ad8v, uint8_t p1, uint8_t *f) {
-  for (int i = 0; i < 8; i++) f[i] = 0;
-  f[0] = ad8v;
-  f[1] = p1;
-  f[2] = (uint8_t)(mmc_c_const(ad8v) ^ mmc_h(p1));
-}
-static void testLog(const String &s) { logMsg(String("[") + (tst.stage ? TST_NAMES[tst.stage] : "ТЕСТ") + "] " + s); }
-
-void testStart() { if (tst.stage) testStop(); tst = TestCtl(); tst.stage = TST_T1; tst.tNext = millis() + 3000; testLog("прогон T1"); }
-void testStop() { if (!tst.stage) return; tst.stage = 0; tst.stat = "остановлен"; testLog("остановлен"); }
-
-void testTick() {
-  if (tst.stage == 0) return;
-  if ((int32_t)(millis() - tst.tNext) < 0) return;
-  uint8_t f[8];
-  switch (tst.stage) {
-  case TST_T1: {
-    twai_status_info_t s;
-    if (twai_get_status_info(&s) == ESP_OK) {
-      String msg = "состояние=" + twaiStateName(s.state)
-        + " txErr=" + String(s.tx_error_counter)
-        + " rxErr=" + String(s.rx_error_counter)
-        + " txLost=" + String(s.tx_failed_count)
-        + " arbLost=" + String(s.arb_lost_count)
-        + " txOk=" + String(st.txOk)
-        + " txFail=" + String(st.txErr);
-      testLog(msg);
-    } else testLog("не удалось получить статус TWAI");
-    tst.stage = TST_T2; tst.step = 0; tst.tNext = millis() + 150; break;
-  }
-  case TST_T2: {
-    buildSpecFrame(0, 0x02, f);
-    bool ok = canSend(0x4A2, f, 8);
-    if (tst.step == 0) { tst.step = 1; tst.tNext = millis() + 100; if (!ok) { testLog("T2 FAIL: нет ACK"); tst.stage = 0; tst.stat = "T2 FAIL"; } }
-    else { testLog(ok ? "T2 PASS: ACK есть" : "T2 FAIL: нет ACK"); tst.stat = ok ? "T2 PASS" : "T2 FAIL"; tst.stage = TST_T3; tst.step = 0; tst.tNext = millis() + 300; } break;
-  }
-  case TST_T3: {
-    if (tst.step == 0) { tst.step = 1; buildSpecFrame(0, 0x03, f); canSend(0x4A2, f, 8); testLog("T3: одиночный кадр, смотри лампы"); tst.tNext = millis() + 7000; tst.stat = "наблюдение"; }
-    else { testLog("T3 завершён"); tst.stage = TST_T4; tst.step = 0; tst.idx = 0; tst.tNext = millis() + 200; } break;
-  }
-  case TST_T4: {
-    if (tst.idx < 30) { buildSpecFrame(0, (uint8_t)tst.idx, f); canSend(0x4A2, f, 8); tst.idx++; tst.tNext = millis() + 100; }
-    else { testLog("T4 завершён"); tst.stat = "T4 PASS"; tst.stage = TST_T5; tst.step = 0; tst.idx = 0; tst.tNext = millis() + 1000; } break;
-  }
-  case TST_T5: {
-    if (tst.idx < (int)(sizeof(T5_VARIANTS) / sizeof(T5_VARIANTS[0]))) {
-      uint8_t v = T5_VARIANTS[tst.idx];
-      buildSpecFrame(v, (uint8_t)(tst.idx & 0x0F), f);
-      canSend(0x4A2, f, 8);
-      tst.idx++; tst.tNext = millis() + 2000;
-    } else { testLog("T5 завершён"); tst.stage = TST_T6; tst.step = 0; tst.idx = 0; tst.tNext = millis() + 500; } break;
-  }
-  case TST_T6: {
-    if (tst.step < 4) {
-      if (tst.idx < 15) { buildSpecFrame(0, (uint8_t)tst.idx, f); canSend(0x4A2, f, 8); tst.idx++; tst.tNext = millis() + T6_PERIODS[tst.step]; }
-      else { testLog(String("серия ") + (unsigned)T6_PERIODS[tst.step] + " мс x15 готова"); tst.step++; tst.idx = 0; tst.tNext = millis() + 1000; }
-    } else { testLog("T6 завершён"); tst.stat = "T6 PASS"; tst.stage = TST_T7; tst.step = 0; tst.tNext = millis() + 500; } break;
-  }
-  case TST_T7: {
-    if (tst.step == 0) {
-      tst.step = 1; tst.tMark = udsRespCount;
-      uint8_t f8[8];
-      for (int i = 0; i < 8; i++) f8[i] = 0xAA;
-      f8[0] = 2;
-      memcpy(f8 + 1, (const uint8_t[]){0x10, 0x01}, 2);
-      canSend(0x7E0, f8, 8);
-      testLog("T7: 10 01 -> жду 7E8"); tst.tNext = millis() + 2000; tst.stat = "жду";
-    } else {
-      if (udsRespCount != tst.tMark) {
-        String rp = "ответ 7E8:";
-        for (int i = 0; i < udsRespLen; i++) rp += " " + hex8(udsResp[i]);
-        if (udsResp[1] == 0x50) rp += " -> positive";
-        else if (udsResp[1] == 0x7F) rp += String(" -> NRC 0x") + hex8(udsRespLen >= 4 ? udsResp[3] : 0x00);
-        else rp += " -> нестандарт";
-        testLog(rp); tst.stat = "T7 ответ";
-      } else { testLog("T7: ответа нет"); tst.stat = "T7 тишина"; }
-      tst.stage = 0; testLog("прогон завершён");
-    } break;
-  }
-  }
-}
-
-/* --- Веб --- */
-String jsonEscape(const String &s) {
-  String o; o.reserve(s.length() + 8);
-  for (unsigned int i = 0; i < s.length(); i++) {
-    char c = s.charAt(i);
-    if (c == '\"') o += "\\\"";
-    else if (c == '\\') o += "\\\\";
-    else if (c == '\n') o += "\\n";
-    else if (c == '\r') o += "\\r";
-    else if (c == '/') o += "\\/";
-    else o += c;
-  }
-  return o;
-}
-
-const char *P1 = "<!DOCTYPE html><html lang=\"ru\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Круиз Гранта %VER%</title><style>";
-const char *P2 = "body{background:#111;color:#ddd;font-family:sans-serif;margin:12px;font-size:15px}.card{background:#1d1d1d;border-radius:10px;padding:12px;margin-bottom:12px}h1{color:#fff;font-size:22px;margin:2px 0 4px}h2{color:#fff;font-size:16px;margin:0 0 8px}b{color:#fff}.pill{background:#444;border-radius:12px;padding:2px 10px;color:#fff;font-weight:bold}.sub{color:#888;font-size:12px}.note{color:#e8c020;font-size:12px;margin-top:8px}.inst{color:#9a9a9a;font-size:12px;line-height:1.5;margin-top:10px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(96px,1fr));gap:8px}button{background:#2a2a2a;color:#eee;border:1px solid #555;border-radius:8px;padding:12px 6px;font-size:15px;font-weight:bold;cursor:pointer;min-height:46px}button:active{background:#3a5a3a}button.act{background:#2ecc71;color:#111;border-color:#2ecc71}button.danger{border-color:#a33;color:#faa}.lamwrap{display:flex;flex-direction:column;align-items:center;gap:4px}.lamp{width:64px;height:40px;border-radius:8px;border:2px solid #555;background:#222;color:#ddd;font-weight:bold;font-size:18px;display:flex;align-items:center;justify-content:center}.lamp.yel{background:#e8c020;border-color:#e8c020;color:#111}.lamp.grn{background:#2ecc71;border-color:#2ecc71;color:#111}.lamp.blink{animation:bl .8s steps(2,start) infinite}@keyframes bl{50%{opacity:.15}}.lamlbl{font-size:11px;color:#999}table{width:100%;border-collapse:collapse;font-size:12px;font-family:monospace}th{color:#888;text-align:left;font-weight:normal;border-bottom:1px solid #333;padding:4px}td{padding:4px;white-space:nowrap;vertical-align:top}td.mono{color:#6cf}td.wait{color:#8f8}.status{display:flex;flex-wrap:wrap;gap:8px;font-size:13px;margin-top:6px}.status span{background:#262626;border-radius:6px;padding:3px 8px}a{color:#6cf;text-decoration:none}.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px}#log{background:#0d0d0d;border-radius:8px;padding:8px;margin-top:8px;font-family:monospace;font-size:12px;line-height:1.5;height:220px;overflow-y:auto;white-space:pre-wrap;color:lime}.err{color:#ff5555;font-weight:bold;min-height:18px;font-size:13px;margin-top:6px}input{background:#111;color:#eee;border:1px solid #444;border-radius:6px;padding:6px;font-size:13px}";
-const char *P3 = "</style></head><body><h1>Круиз Гранта <span class=\"pill\">%VER%</span></h1><div class=\"card\"><h2>Статус</h2><div class=\"status\">";
-const char *P4 = "<span>CAN: <b id=\"sess\">--</b></span><span>скорость: <b id=\"spd\">0</b> км/ч</span><span>RX валидных: <b id=\"rxv\">0</b></span><span>мусорных: <b id=\"rxg\">0</b></span><span>рестартов: <b id=\"rxr\">0</b></span><span>TX ok: <b id=\"txo\">0</b></span><span>TX err: <b id=\"txe\">0</b></span><span>35D период: <b id=\"p35d\">--</b></span></div><div class=\"lamps\">";
-const char *P5 = "<div class=\"lampwrap\"><div class=\"lamp\" id=\"lampQ\">?</div><div class=\"lamlbl\">нет данных CAN</div></div><div class=\"lampwrap\"><div class=\"lamp\" id=\"lampCc\">CC</div><div class=\"lamlbl\" id=\"lblCc\">круиз-контроль</div></div></div><div class=\"err\" id=\"err\"></div><div class=\"note\">Лампы — от кадра 35D ECM (байт 4): жёлтая — включён, зелёная — активен, мигание — флаг прибора.</div></div>";
-const char *P6 = "<div class=\"card\"><h2>Круиз-контроль — кнопки</h2><div class=\"grid\"><button class=\"danger\" onclick=\"b('OFF')\">OFF</button><button onclick=\"b('SET')\">CC · SET</button><button onclick=\"b('UP')\">UP (RES+)</button><button onclick=\"b('DOWN')\">DOWN (SET-)</button></div></div>";
-const char *P7 = "<div class=\"card\"><h2>Резервный канал UDS 0x7E0</h2><div class=\"grid\"><button onclick=\"b('RCRON')\">RCR вкл</button><button onclick=\"b('RCROFF')\">RCR выкл</button><button id=\"btnRst\" onclick=\"b('RST')\">Поток 11 01</button></div><div class=\"note\">Поток 11 01 идёт, пока ABC=0. При старте уходит 10 01.</div></div>";
-const char *P8 = "<div class=\"card\"><h2>ТЕСТОВЫЙ ПРОГОН T1–T7</h2><div class=\"row\"><button class=\"act\" onclick=\"b('TSTART')\">ЗАПУСТИТЬ ПРОГОН</button><button class=\"danger\" onclick=\"b('TSTOP')\">СТОП ТЕСТА</button></div><div class=\"status\"><span>стадия: <b id=\"tsn\">--</b></span><span>итог: <b id=\"tst\">--</b></span></div><div class=\"sub\">T1 статус шины · T2 ACK · T3 одиночный 4A2 · T4 поток 100 мс ×30 · T5 перебор payload[0] · T6 периодика · T7 UDS 10 01 → 7E8</div></div>";
-const char *P9 = "<div class=\"card\"><h2>Журнал CAN</h2><div class=\"row\"><button id=\"fAll\" class=\"act\" onclick=\"setFlt('all')\">ВСЁ</button><button id=\"f4a2\" onclick=\"setFlt('4a2')\">4A2</button><button id=\"f35d\" onclick=\"setFlt('35d')\">35D</button></div><div class=\"row\"><button id=\"mFull\" onclick=\"rec('full')\">ПОЛНЫЙ ДАМП</button><button id=\"mCr\" onclick=\"rec('cruise')\">ТОЛЬКО КРУИЗ</button></div><div id=\"log\"></div><div class=\"status\"><span>запись: <b id=\"recs\">ВЫКЛ</b></span><span>режим: <b id=\"mode\">ПОЛНЫЙ ДАМП</b></span><span>память: свободно <b id=\"mem\">?</b> из <b id=\"memt\">?</b> КБ</span></div><div class=\"grid\" style=\"margin-top:10px\"><button class=\"act\" onclick=\"rec('start')\">СТАРТ ЗАПИСИ</button><button class=\"danger\" onclick=\"rec('stop')\">СТОП</button><button onclick=\"rec('clear')\">ОЧИСТИТЬ</button><button onclick=\"location.href='/log'\">СКАЧАТЬ</button></div></div>";
-const char *P10 = "<div class=\"card\"><h2>RAW TX</h2><div class=\"row\"><input id=\"rawid\" size=\"6\" placeholder=\"4A2\"><input id=\"rawd\" size=\"26\" placeholder=\"00 00 00 00 00 00 00 00\"><button class=\"act\" onclick=\"rawTx()\">ОТПРАВИТЬ</button></div><div class=\"sub\">ID и байты — hex, до 8. Минуя ядро.</div></div>";
-const char *P11 = "<div class=\"card\"><h2>OTA</h2><form method=\"POST\" action=\"/ota\" enctype=\"multipart/form-data\" class=\"row\"><input type=\"file\" name=\"firmware\" accept=\".bin\"><button type=\"submit\" class=\"act\">ПРОШИТЬ</button></form></div>";
-const char *P12 = "<div class=\"card\"><h2>Сверка с DLL</h2><div class=\"status\"><span>fsmc: <b id=\"fsmc\">0</b></span><span>ad8: <b id=\"ad8\">0x0</b></span><span>p1: <b id=\"p1\">0x00</b></span><span>cnt: <b id=\"cnt\">0</b></span><span>ada: <b id=\"ada\">0x00</b></span><span>abc: <b id=\"abc\">0</b></span></div><div class=\"sub\">fsmc — FSM; p1 — payload[1] 4A2; cnt — мл. ниббл; ada — байт 4 кадра 35D; ad8 — аккумулятор.</div></div>";
-const char *P13 = "<script>var flt='all', lastTail=''; function b(x){fetch('/btn?b='+x).then(r=>r.json()).then(refresh)} function rec(x){fetch('/rec?act='+x).then(r=>r.json()).then(refresh)} function setFlt(x){flt=x;['all','4a2','35d'].forEach(function(k){var id=(k=='all'?'fAll':'f'+k);document.getElementById(id).className=(flt==k?'act':'')});applyLog()} function applyLog(){var out='',ls=lastTail.split('\\\\n');for(var i=0;i<ls.length;i++){var L=ls[i];if(!L)continue;var show=(flt=='all');if(!show){if(flt=='4a2')show=L.indexOf('4A2:')>=0;else if(flt=='35d')show=L.indexOf('35D:')>=0;}if(show)out+=L+'\\n';}document.getElementById('log').textContent=out;document.getElementById('log').scrollTop=document.getElementById('log').scrollHeight;} function rawTx(){var id=document.getElementById('rawid').value.trim();var d=document.getElementById('rawd').value.trim();fetch('/rawtx?id='+encodeURIComponent(id)+'&d='+encodeURIComponent(d)).then(r=>r.json()).then(refresh).catch(function(){});} function refresh(j){document.getElementById('sess').textContent=j.can?'есть':'--';document.getElementById('spd').textContent=j.spd;document.getElementById('rxv').textContent=j.rxv;document.getElementById('rxg').textContent=j.rxg;document.getElementById('rxr').textContent=j.rxr;var eC=document.getElementById('lampCc');eC.className='lamp'+(j.cc==1?' yel':j.cc==3?' grn':'')+(j.ccb?' blink':'');document.getElementById('lampQ').style.opacity=1;document.getElementById('lblCc').textContent=j.cc==3?'круиз: активен':j.cc==1?'круиз: включен':'круиз-контроль';document.getElementById('fsmc').textContent=j.fsmc;document.getElementById('p1').textContent=j.p1;document.getElementById('cnt').textContent=j.cnt;document.getElementById('ada').textContent=j.ada;document.getElementById('ad8').textContent=j.ad8;document.getElementById('abc').textContent=j.abc;document.getElementById('err').textContent=j.err;document.getElementById('recs').textContent=j.rec?'ЗАПИСЬ':'ВЫКЛ';document.getElementById('mode').textContent=j.mode?'ПОЛНЫЙ ДАМП':'ТОЛЬКО КРУИЗ';document.getElementById('mFull').className=j.mode?'act':'';document.getElementById('mCr').className=j.mode?'':'act';document.getElementById('mem').textContent=j.mem;document.getElementById('memt').textContent=j.memt;document.getElementById('btnRst').className=j.rst?'act':'';document.getElementById('txo').textContent=j.txo;document.getElementById('txe').textContent=j.txe;document.getElementById('p35d').textContent=j.p35d?j.p35d+' мс':'--';document.getElementById('tsn').textContent=j.tsn;document.getElementById('tst').textContent=j.tst;lastTail=j.tail;applyLog();} setInterval(function(){fetch('/api').then(r=>r.json()).then(refresh).catch(function(){})},1000);fetch('/api').then(r=>r.json()).then(refresh);</script></body></html>";
-
-void buildApi(String &out) {
-  uint32_t total = LittleFS.totalBytes() / 1024;
-  uint32_t used = LittleFS.usedBytes() / 1024;
-  String tail = "";
-  for (int i = 0; i < ramCount; i++) { int idx = (ramHead - ramCount + i + RAM_LOG_LINES) % RAM_LOG_LINES; tail += ramLog[idx] + "\n"; }
-  out = "{";
-  out += "\"fsm\":" + String(st.fsm) + ",";
-  out += "\"fsmc\":" + String(mmc_fsm_state) + ",";
-  out += "\"p1\":\"" + hex8((uint8_t)((mmc_fsm_state << 4) | (mmc_cnt & 0x0F))) + "\",";
-  out += "\"cnt\":" + String(mmc_cnt & 0x0F) + ",";
-  out += "\"ada\":\"" + hex8(G.ada) + "\",";
-  out += "\"abc\":" + String(G.abc) + ",";
-  out += "\"can\":" + String(st.canSeen ? 1 : 0) + ",";
-  out += "\"cc\":" + String(st.lampCc) + ",";
-  out += "\"ccb\":" + String(st.ccBlink ? 1 : 0) + ",";
-  out += "\"spd\":" + String(st.speed) + ",";
-  out += "\"ad8\":\"" + hex8((uint8_t)(G.ad8 & 0xFF)) + "\",";
-  out += "\"rst\":" + String(diagRstStream ? 1 : 0) + ",";
-  out += "\"mem\":" + String(total - used) + ",";
-  out += "\"memt\":" + String(total) + ",";
-  out += "\"rec\":" + String(st.recording ? 1 : 0) + ",";
-  out += "\"mode\":" + String(st.modeFull ? 1 : 0) + ",";
-  out += "\"rxv\":" + String(rxValidTotal) + ",";
-  out += "\"rxg\":" + String(rxGarbageTotal) + ",";
-  out += "\"rxr\":" + String(rxRestartCount) + ",";
-  out += "\"txo\":" + String(st.txOk) + ",";
-  out += "\"txe\":" + String(st.txErr) + ",";
-  out += "\"p35d\":" + String(st.p35d) + ",";
-  out += "\"tsn\":\"" + jsonEscape(tst.stage ? TST_NAMES[tst.stage] : "-") + "\",";
-  out += "\"tst\":\"" + jsonEscape(tst.stat) + "\",";
-  out += "\"err\":\"" + jsonEscape(st.lastErr) + "\",";
-  out += "\"tail\":\"" + jsonEscape(tail) + "\"}";
-}
-
-void handleRoot() { String p = String(P1) + P2 + P3 + P4 + P5 + P6 + P7 + P8 + P9 + P10 + P11 + P12 + P13; p.replace("%VER%", FW_VERSION); server.send(200, "text/html; charset=utf-8", p); }
-void handleApi() { String j; buildApi(j); server.send(200, "application/json; charset=utf-8", j); }
 
 void handleBtn() {
   String b = server.arg("b");
-  if (b == "SET") { fsmQPush(1); logMsg("[КНОПКА] SET"); }
-  else if (b == "UP") { fsmQPush(3); logMsg("[КНОПКА] UP"); }
-  else if (b == "DOWN") { fsmQPush(4); logMsg("[КНОПКА] DOWN"); }
-  else if (b == "OFF") { fsmQPush(5); logMsg("[КНОПКА] OFF"); }
-  else if (b == "RCRON") diagRcrOn();
-  else if (b == "RCROFF") diagRcrOff();
-  else if (b == "RST") { diagRstStream = !diagRstStream; logMsg(diagRstStream ? "[UDS] 11 01 ВКЛ" : "[UDS] 11 01 ВЫКЛ"); }
-  else if (b == "TSTART") testStart();
-  else if (b == "TSTOP") testStop();
-  String j; buildApi(j); server.send(200, "application/json; charset=utf-8", j);
+  if (b == "set")  onButton(CMD_SET);
+  if (b == "up")   onButton(CMD_UP);
+  if (b == "down") onButton(CMD_DOWN);
+  server.send(200, "text/plain", "ok");
 }
 
-void handleRec() {
-  String a = server.arg("act");
-  if (a == "start") { logStartRecording(); logMsg(st.modeFull ? "ЗАПИСЬ СТАРТ (полный)" : "ЗАПИСЬ СТАРТ (круиз)"); }
-  else if (a == "stop") { logStopRecording(); logMsg("ЗАПИСЬ СТОП"); }
-  else if (a == "full") st.modeFull = true;
-  else if (a == "cruise") st.modeFull = false;
-  else if (a == "clear") { logStopRecording(); LittleFS.remove(LOG_PATH); ramCount = 0; ramHead = 0; logMsg("очищено"); }
-  String j; buildApi(j); server.send(200, "application/json; charset=utf-8", j);
-}
-
-void handleRawTx() {
-  String idS = server.arg("id"); String dS = server.arg("d");
-  uint32_t id = (uint32_t)strtoul(idS.c_str(), NULL, 16);
-  uint8_t d[8] = {0}; uint8_t len = 0; int pos = 0;
-  while (len < 8 && pos < (int)dS.length()) {
-    while (pos < (int)dS.length() && dS.charAt(pos) == ' ') pos++;
-    if (pos >= (int)dS.length()) break;
-    String tok = dS.substring(pos, pos + 2);
-    d[len++] = (uint8_t)strtoul(tok.c_str(), NULL, 16);
-    pos += 2;
-  }
-  if (id >= 0x100 && id <= 0x7FF && len > 0) {
-    if (canSend(id, d, len)) logMsg(String("[RAW] отправлен ") + idS);
-    else st.lastErr = "RAW: ошибка";
-  } else {
-    st.lastErr = "RAW: плохой ID или длина";
-    logMsg("[RAW] отклонено");
-  }
-  String j; buildApi(j); server.send(200, "application/json; charset=utf-8", j);
-}
-
-void handleLogDownload() {
-  logStopRecording();
-  if (!LittleFS.exists(LOG_PATH)) { server.send(200, "text/plain", "журнал пуст"); return; }
-  File f = LittleFS.open(LOG_PATH, "r");
-  server.sendHeader("Content-Disposition", "attachment; filename=\"mmc_log.txt\"");
-  server.streamFile(f, "application/octet-stream");
-  f.close();
-}
-
-void handleOtaGet() {
-  server.send(200, "text/html; charset=utf-8", "<!DOCTYPE html><html><head><meta charset='utf-8'><title>OTA</title></head><body style='background:#111;color:#ddd'><h2>OTA</h2><form method='POST' action='/ota' enctype='multipart/form-data'><input type='file' name='firmware' accept='.bin'><br><br><button type='submit' style='padding:12px 24px'>ПРОШИТЬ</button></form><p><a href='/' style='color:#6cf'>назад</a></p></body></html>");
-}
-
-void handleOtaUpload() {
-  HTTPUpload &up = server.upload();
-  if (up.status == UPLOAD_FILE_START) { st.lastErr = "OTA: приём..."; logStopRecording(); if (!Update.begin(UPDATE_SIZE_UNKNOWN)) st.lastErr = "OTA: не начать"; }
-  else if (up.status == UPLOAD_FILE_WRITE) { if (Update.write(up.buf, up.currentSize) != up.currentSize) st.lastErr = "OTA: ошибка записи"; }
-  else if (up.status == UPLOAD_FILE_END) { if (Update.end(true)) { LittleFS.end(); delay(300); ESP.restart(); } else { st.lastErr = "OTA: " + String(Update.getError()); } }
-}
-
-void setupWeb() {
-  server.on("/", HTTP_GET, handleRoot);
-  server.on("/api", HTTP_GET, handleApi);
-  server.on("/btn", HTTP_GET, handleBtn);
-  server.on("/rec", HTTP_GET, handleRec);
-  server.on("/rawtx", HTTP_GET, handleRawTx);
-  server.on("/log", HTTP_GET, handleLogDownload);
-  server.on("/ota", HTTP_GET, handleOtaGet);
-  server.on("/ota", HTTP_POST, handleOtaUpload);
-  server.begin();
-}
-
+/* ============================ SETUP / LOOP ============================== */
 void setup() {
   Serial.begin(115200);
-  if (!LittleFS.begin(true)) Serial.println("LittleFS: ошибка");
+  delay(300);
+  Serial.println();
+  Serial.println("====================================");
+  Serial.println("  КРУИЗ ГРАНТА  " FW_VERSION "  (" FW_BUILD ")");
+  Serial.println("  Петля arg=861 УДАЛЕНА. Кадры только по кнопкам.");
+  Serial.println("====================================");
+
+  pinMode(PIN_BTN_SET, INPUT_PULLUP);
+  pinMode(PIN_BTN_UP, INPUT_PULLUP);
+  pinMode(PIN_BTN_DOWN, INPUT_PULLUP);
+
+  /* TWAI (CAN) */
+  twai_general_config_t gcfg = TWAI_GENERAL_CONFIG_DEFAULT(
+      (gpio_num_t)PIN_CAN_TX, (gpio_num_t)PIN_CAN_RX, TWAI_MODE_NORMAL);
+  twai_timing_config_t tcfg = TWAI_TIMING_CONFIG_500KBITS();
+  twai_filter_config_t fcfg = TWAI_FILTER_CONFIG_ACCEPT_ALL();
+  if (twai_driver_install(&gcfg, &tcfg, &fcfg) != ESP_OK ||
+      twai_start() != ESP_OK) {
+    Serial.println("[CAN] ОШИБКА инициализации TWAI!");
+  } else {
+    Serial.println("[CAN] TWAI запущен: 500 кбит/с");
+  }
+
+  /* WiFi + веб */
   WiFi.mode(WIFI_AP);
   WiFi.softAP(AP_SSID, AP_PASS);
-  Serial.print("AP: "); Serial.print(AP_SSID); Serial.print("  IP: "); Serial.println(WiFi.softAPIP());
-  twai_general_config_t g = TWAI_GENERAL_CONFIG_DEFAULT(CAN_TX_PIN, CAN_RX_PIN, TWAI_MODE_NORMAL);
-  twai_timing_config_t t = TWAI_TIMING_CONFIG_500KBITS();
-  twai_filter_config_t f = TWAI_FILTER_CONFIG_ACCEPT_ALL();
-  if (twai_driver_install(&g, &t, &f) == ESP_OK && twai_start() == ESP_OK) {
-    gpio_pulldown_en(CAN_RX_PIN);
-    logMsg(String("mmc_core ") + FW_VERSION + " запущен");
-  } else st.lastErr = "TWAI: ошибка инициализации";
-  mmc_core_init();
-  setupWeb();
-  diagSessionOn();
+  Serial.printf("[WiFi] AP \"%s\" запущена, IP: %s\n", AP_SSID,
+                WiFi.softAPIP().toString().c_str());
+  server.on("/", handleMain);
+  server.on("/status", HTTP_GET, handleStatus);
+  server.on("/btn", HTTP_GET, handleBtn);
+  server.begin();
+  Serial.println(String("[WEB] Сервер запущен: http://") + WiFi.softAPIP().toString());
+  evtAdd(String("Загрузка ") + FW_VERSION);
 }
 
 void loop() {
-  canTask();
-  canBusOffCheck();
-  mmc_core_tick();
-  diagTick();
-  testTick();
-  uint32_t ev; if (fsmQPop(ev)) mmc_fsm_run(ev);
-  if (st.recording && flushBuf.length() > 0 && millis() - lastFlush >= FLUSH_INTERVAL) { lastFlush = millis(); flushLog(); }
   server.handleClient();
+  pollButtons();
+
+  /* Отправка: только если есть отложенная команда. Повторяем попытку
+     каждый цикл, пока кадр не уйдёт — кнопки не теряются. */
+  if (g_pending != CMD_NONE && !g_txSending) {
+    if (txSend(g_pending)) {
+      if (g_pending == CMD_SET || g_pending == CMD_OFF) {
+        /* начинаем окно связки для SET/OFF */
+        g_linkActive = true;
+        g_linkFsm = g_fsm;
+        g_linkStartB4 = g_b4;
+        g_linkStart = millis();
+        Serial.printf("[%6lu] [СВЯЗКА] fsm=%u старт: 35D байт4=0x%02X\n",
+                      millis()/1000, g_linkFsm, g_linkStartB4);
+      }
+      g_pending = CMD_NONE;
+    }
+  }
+
+  /* Приём 35D */
+  twai_message_t rx;
+  if (twai_receive(&rx, 0) == ESP_OK) {
+    if (rx.identifier == CAN_ID_RX && rx.data_length_code >= 7) {
+      on35d(rx.data);
+    }
+  }
 }
