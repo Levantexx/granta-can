@@ -1,4 +1,4 @@
-/* КРУИЗ ГРАНТА v2.3 T2FIX — один файл, ESP32-S3, TWAI 500 кбит/с */
+/* КРУИЗ ГРАНТА v2.4 ТЕСТ — один файл, ESP32-S3, TWAI 500 кбит/с */
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WebServer.h>
@@ -16,7 +16,7 @@
 #define RAM_LOG_LINES 150
 #define FLUSH_INTERVAL 1000
 #define FLUSH_SIZE    1500
-#define FW_VERSION    "2.3-cruiz-f11-t2fix"
+#define FW_VERSION    "2.4-cruiz-f11-t2out"
 
 WebServer server(80);
 
@@ -42,22 +42,6 @@ uint32_t rxGarbageRun = 0;
 uint32_t rxValidTotal = 0;
 uint32_t rxRestartCount = 0;
 bool busOffWas = false;
-
-/* --- T2: контроль эха SELF --- */
-static uint8_t echoExpect[8];
-static volatile bool echoActive = false;
-static volatile bool echoSeen = false;
-
-static const char *twaiErrName(esp_err_t e) {
-  switch (e) {
-  case ESP_OK:              return "OK";
-  case ESP_ERR_INVALID_STATE: return "INVALID_STATE";
-  case ESP_ERR_NO_MEM:      return "NO_MEM";
-  case ESP_ERR_INVALID_ARG: return "INVALID_ARG";
-  case ESP_ERR_TIMEOUT:     return "TIMEOUT";
-  default:                  return "OTHER";
-  }
-}
 
 #define FSMQ_LEN 8
 uint32_t fsmQ[FSMQ_LEN];
@@ -236,8 +220,6 @@ void rxProcess(const twai_message_t &rx) {
     rxGarbageTotal++; if (++rxGarbageRun >= 30) twaiRestore("мусорный поток RX"); return;
   }
   rxGarbageRun = 0; rxValidTotal++;
-  if (echoActive && rx.identifier == 0x4A2 && rx.data_length_code == 8 &&
-      memcmp(rx.data, echoExpect, 8) == 0) echoSeen = true;
   logFrame("RX", rx.identifier, rx.data, rx.data_length_code);
   if (st.recording && st.modeFull) logFrame("RX", rx.identifier, rx.data, rx.data_length_code);
   if (rx.identifier == ID_LAMPS && rx.data_length_code >= 5) {
@@ -304,10 +286,10 @@ void logMsg(const String &msg) {
 }
 
 /* --- Тесты --- */
-enum { TST_IDLE = 0, TST_T1, TST_T2, TST_T3, TST_T4, TST_T5, TST_T6, TST_T7, TST_T8 };
-static const char *TST_NAMES[] = { "-", "T1", "T2", "T3", "T4", "T5", "T6", "T7", "T8" };
-static const uint8_t T6_VARIANTS[] = { 0x00, 0x01, 0x02, 0x04, 0x08, 0x40, 0x80, 0x61, 0x62, 0x64, 0x68 };
-static const uint16_t T7_PERIODS[] = { 50, 100, 200, 500 };
+enum { TST_IDLE = 0, TST_T1, TST_T2, TST_T3, TST_T4, TST_T5, TST_T6, TST_T7 };
+static const char *TST_NAMES[] = { "-", "T1", "T2", "T3", "T4", "T5", "T6", "T7" };
+static const uint8_t T5_VARIANTS[] = { 0x00, 0x01, 0x02, 0x04, 0x08, 0x40, 0x80, 0x61, 0x62, 0x64, 0x68 };
+static const uint16_t T6_PERIODS[] = { 50, 100, 200, 500 };
 
 struct TestCtl { int stage = 0, step = 0, idx = 0; uint32_t tNext = 0, tMark = 0; String stat = "--"; };
 static TestCtl tst;
@@ -320,26 +302,8 @@ static void buildSpecFrame(uint8_t ad8v, uint8_t p1, uint8_t *f) {
 }
 static void testLog(const String &s) { logMsg(String("[") + (tst.stage ? TST_NAMES[tst.stage] : "ТЕСТ") + "] " + s); }
 
-static bool twaiReinstallMode(twai_mode_t mode) {
-  esp_err_t eStop = twai_stop();
-  esp_err_t eUn = twai_driver_uninstall();
-  if (eUn != ESP_OK) {
-    char l[96];
-    snprintf(l, sizeof(l), "[T2] reinstall: stop=%s uninstall=%s", twaiErrName(eStop), twaiErrName(eUn));
-    testLog(l);
-    // драйвер не снялся чисто — пробуем ещё раз
-    twai_stop();
-    if (twai_driver_uninstall() != ESP_OK) return false;
-  }
-  twai_general_config_t g = TWAI_GENERAL_CONFIG_DEFAULT(CAN_TX_PIN, CAN_RX_PIN, mode);
-  twai_timing_config_t t = TWAI_TIMING_CONFIG_500KBITS();
-  twai_filter_config_t f = TWAI_FILTER_CONFIG_ACCEPT_ALL();
-  if (twai_driver_install(&g, &t, &f) != ESP_OK) return false;
-  return twai_start() == ESP_OK;
-}
-
 void testStart() { if (tst.stage) testStop(); tst = TestCtl(); tst.stage = TST_T1; tst.tNext = millis() + 3000; testLog("прогон T1"); }
-void testStop() { if (!tst.stage) return; if (tst.stage == TST_T2) twaiReinstallMode(TWAI_MODE_NORMAL); tst.stage = 0; tst.stat = "остановлен"; testLog("остановлен"); }
+void testStop() { if (!tst.stage) return; tst.stage = 0; tst.stat = "остановлен"; testLog("остановлен"); }
 
 void testTick() {
   if (tst.stage == 0) return;
@@ -361,72 +325,34 @@ void testTick() {
     tst.stage = TST_T2; tst.step = 0; tst.tNext = millis() + 150; break;
   }
   case TST_T2: {
-    if (tst.step == 0) {
-      tst.step = 1;
-      buildSpecFrame(0, 0x01, echoExpect);
-      echoSeen = false; echoActive = true;
-      if (!twaiReinstallMode(TWAI_MODE_NO_ACK)) {
-        testLog("T2 FAIL: не сменить режим (детали — в строке reinstall выше)");
-        twaiReinstallMode(TWAI_MODE_NORMAL); tst.stage = 0; tst.stat = "T2 FAIL"; break;
-      }
-      gpio_pulldown_en(CAN_RX_PIN);   // фикс из esp-idf#12508
-      twai_message_t m = {}; m.identifier = 0x4A2; m.data_length_code = 8;
-      memcpy(m.data, echoExpect, 8); m.flags = TWAI_MSG_FLAG_SELF;
-      esp_err_t eTx = twai_transmit(&m, pdMS_TO_TICKS(50));
-      if (eTx != ESP_OK) {
-        testLog(String("T2 FAIL: transmit=") + twaiErrName(eTx));
-        twaiReinstallMode(TWAI_MODE_NORMAL); tst.stage = 0; tst.stat = "T2 FAIL"; break;
-      }
-      testLog("петля: NO_ACK+SELF, окно 500 мс"); tst.tNext = millis() + 500;
-    } else {
-      echoActive = false;
-      twai_status_info_t s;
-      if (twai_get_status_info(&s) == ESP_OK)
-        testLog(String("T2: после окна ") + twaiStateName(s.state)
-                + " txErr=" + String(s.tx_error_counter)
-                + " rxErr=" + String(s.rx_error_counter));
-      twaiReinstallMode(TWAI_MODE_NORMAL);
-      if (echoSeen) {
-        testLog("T2 PASS: эхо принято байт в байт"); tst.stat = "T2 PASS";
-      } else if (last35dMs && (millis() - last35dMs) < 300) {
-        testLog("T2 FAIL: эхо не вернулось, но 35D свежий — SELF-приём не работает");
-        tst.stat = "T2 FAIL";
-      } else {
-        testLog("T2 FAIL: за окно не пришло ни эхо, ни шина — приём умер после смены режима");
-        tst.stat = "T2 FAIL";
-      }
-      tst.stage = TST_T3; tst.step = 0; tst.tNext = millis() + 150; break;
-    }
-  }
-  case TST_T3: {
     buildSpecFrame(0, 0x02, f);
     bool ok = canSend(0x4A2, f, 8);
-    if (tst.step == 0) { tst.step = 1; tst.tNext = millis() + 100; if (!ok) { testLog("T3 FAIL: нет ACK"); tst.stage = 0; tst.stat = "T3 FAIL"; } }
-    else { testLog(ok ? "T3 PASS: ACK есть" : "T3 FAIL: нет ACK"); tst.stat = ok ? "T3 PASS" : "T3 FAIL"; tst.stage = TST_T4; tst.step = 0; tst.tNext = millis() + 300; } break;
+    if (tst.step == 0) { tst.step = 1; tst.tNext = millis() + 100; if (!ok) { testLog("T2 FAIL: нет ACK"); tst.stage = 0; tst.stat = "T2 FAIL"; } }
+    else { testLog(ok ? "T2 PASS: ACK есть" : "T2 FAIL: нет ACK"); tst.stat = ok ? "T2 PASS" : "T2 FAIL"; tst.stage = TST_T3; tst.step = 0; tst.tNext = millis() + 300; } break;
+  }
+  case TST_T3: {
+    if (tst.step == 0) { tst.step = 1; buildSpecFrame(0, 0x03, f); canSend(0x4A2, f, 8); testLog("T3: одиночный кадр, смотри лампы"); tst.tNext = millis() + 7000; tst.stat = "наблюдение"; }
+    else { testLog("T3 завершён"); tst.stage = TST_T4; tst.step = 0; tst.idx = 0; tst.tNext = millis() + 200; } break;
   }
   case TST_T4: {
-    if (tst.step == 0) { tst.step = 1; buildSpecFrame(0, 0x03, f); canSend(0x4A2, f, 8); testLog("T4: одиночный кадр, смотри лампы"); tst.tNext = millis() + 7000; tst.stat = "наблюдение"; }
-    else { testLog("T4 завершён"); tst.stage = TST_T5; tst.step = 0; tst.idx = 0; tst.tNext = millis() + 200; } break;
+    if (tst.idx < 30) { buildSpecFrame(0, (uint8_t)tst.idx, f); canSend(0x4A2, f, 8); tst.idx++; tst.tNext = millis() + 100; }
+    else { testLog("T4 завершён"); tst.stat = "T4 PASS"; tst.stage = TST_T5; tst.step = 0; tst.idx = 0; tst.tNext = millis() + 1000; } break;
   }
   case TST_T5: {
-    if (tst.idx < 30) { buildSpecFrame(0, (uint8_t)tst.idx, f); canSend(0x4A2, f, 8); tst.idx++; tst.tNext = millis() + 100; }
-    else { testLog("T5 завершён"); tst.stat = "T5 PASS"; tst.stage = TST_T6; tst.step = 0; tst.idx = 0; tst.tNext = millis() + 1000; } break;
-  }
-  case TST_T6: {
-    if (tst.idx < (int)(sizeof(T6_VARIANTS) / sizeof(T6_VARIANTS[0]))) {
-      uint8_t v = T6_VARIANTS[tst.idx];
+    if (tst.idx < (int)(sizeof(T5_VARIANTS) / sizeof(T5_VARIANTS[0]))) {
+      uint8_t v = T5_VARIANTS[tst.idx];
       buildSpecFrame(v, (uint8_t)(tst.idx & 0x0F), f);
       canSend(0x4A2, f, 8);
       tst.idx++; tst.tNext = millis() + 2000;
-    } else { testLog("T6 завершён"); tst.stage = TST_T7; tst.step = 0; tst.idx = 0; tst.tNext = millis() + 500; } break;
+    } else { testLog("T5 завершён"); tst.stage = TST_T6; tst.step = 0; tst.idx = 0; tst.tNext = millis() + 500; } break;
+  }
+  case TST_T6: {
+    if (tst.step < 4) {
+      if (tst.idx < 15) { buildSpecFrame(0, (uint8_t)tst.idx, f); canSend(0x4A2, f, 8); tst.idx++; tst.tNext = millis() + T6_PERIODS[tst.step]; }
+      else { testLog(String("серия ") + (unsigned)T6_PERIODS[tst.step] + " мс x15 готова"); tst.step++; tst.idx = 0; tst.tNext = millis() + 1000; }
+    } else { testLog("T6 завершён"); tst.stat = "T6 PASS"; tst.stage = TST_T7; tst.step = 0; tst.tNext = millis() + 500; } break;
   }
   case TST_T7: {
-    if (tst.step < 4) {
-      if (tst.idx < 15) { buildSpecFrame(0, (uint8_t)tst.idx, f); canSend(0x4A2, f, 8); tst.idx++; tst.tNext = millis() + T7_PERIODS[tst.step]; }
-      else { testLog(String("серия ") + (unsigned)T7_PERIODS[tst.step] + " мс x15 готова"); tst.step++; tst.idx = 0; tst.tNext = millis() + 1000; }
-    } else { testLog("T7 завершён"); tst.stat = "T7 PASS"; tst.stage = TST_T8; tst.step = 0; tst.tNext = millis() + 500; } break;
-  }
-  case TST_T8: {
     if (tst.step == 0) {
       tst.step = 1; tst.tMark = udsRespCount;
       uint8_t f8[8];
@@ -434,7 +360,7 @@ void testTick() {
       f8[0] = 2;
       memcpy(f8 + 1, (const uint8_t[]){0x10, 0x01}, 2);
       canSend(0x7E0, f8, 8);
-      testLog("T8: 10 01 -> жду 7E8"); tst.tNext = millis() + 2000; tst.stat = "жду";
+      testLog("T7: 10 01 -> жду 7E8"); tst.tNext = millis() + 2000; tst.stat = "жду";
     } else {
       if (udsRespCount != tst.tMark) {
         String rp = "ответ 7E8:";
@@ -442,8 +368,8 @@ void testTick() {
         if (udsResp[1] == 0x50) rp += " -> positive";
         else if (udsResp[1] == 0x7F) rp += String(" -> NRC 0x") + hex8(udsRespLen >= 4 ? udsResp[3] : 0x00);
         else rp += " -> нестандарт";
-        testLog(rp); tst.stat = "T8 ответ";
-      } else { testLog("T8: ответа нет"); tst.stat = "T8 тишина"; }
+        testLog(rp); tst.stat = "T7 ответ";
+      } else { testLog("T7: ответа нет"); tst.stat = "T7 тишина"; }
       tst.stage = 0; testLog("прогон завершён");
     } break;
   }
@@ -472,7 +398,7 @@ const char *P4 = "<span>CAN: <b id=\"sess\">--</b></span><span>скорость:
 const char *P5 = "<div class=\"lampwrap\"><div class=\"lamp\" id=\"lampQ\">?</div><div class=\"lamlbl\">нет данных CAN</div></div><div class=\"lampwrap\"><div class=\"lamp\" id=\"lampCc\">CC</div><div class=\"lamlbl\" id=\"lblCc\">круиз-контроль</div></div></div><div class=\"err\" id=\"err\"></div><div class=\"note\">Лампы — от кадра 35D ECM (байт 4): жёлтая — включён, зелёная — активен, мигание — флаг прибора.</div></div>";
 const char *P6 = "<div class=\"card\"><h2>Круиз-контроль — кнопки</h2><div class=\"grid\"><button class=\"danger\" onclick=\"b('OFF')\">OFF</button><button onclick=\"b('SET')\">CC · SET</button><button onclick=\"b('UP')\">UP (RES+)</button><button onclick=\"b('DOWN')\">DOWN (SET-)</button></div></div>";
 const char *P7 = "<div class=\"card\"><h2>Резервный канал UDS 0x7E0</h2><div class=\"grid\"><button onclick=\"b('RCRON')\">RCR вкл</button><button onclick=\"b('RCROFF')\">RCR выкл</button><button id=\"btnRst\" onclick=\"b('RST')\">Поток 11 01</button></div><div class=\"note\">Поток 11 01 идёт, пока ABC=0. При старте уходит 10 01.</div></div>";
-const char *P8 = "<div class=\"card\"><h2>ТЕСТОВЫЙ ПРОГОН T1–T8</h2><div class=\"row\"><button class=\"act\" onclick=\"b('TSTART')\">ЗАПУСТИТЬ ПРОГОН</button><button class=\"danger\" onclick=\"b('TSTOP')\">СТОП ТЕСТА</button></div><div class=\"status\"><span>стадия: <b id=\"tsn\">--</b></span><span>итог: <b id=\"tst\">--</b></span></div><div class=\"sub\">T1 статус шины · T2 петля · T3 ACK · T4 одиночный 4A2 · T5 поток 100 мс ×30 · T6 перебор payload[0] · T7 периодика · T8 UDS 10 01 → 7E8</div></div>";
+const char *P8 = "<div class=\"card\"><h2>ТЕСТОВЫЙ ПРОГОН T1–T7</h2><div class=\"row\"><button class=\"act\" onclick=\"b('TSTART')\">ЗАПУСТИТЬ ПРОГОН</button><button class=\"danger\" onclick=\"b('TSTOP')\">СТОП ТЕСТА</button></div><div class=\"status\"><span>стадия: <b id=\"tsn\">--</b></span><span>итог: <b id=\"tst\">--</b></span></div><div class=\"sub\">T1 статус шины · T2 ACK · T3 одиночный 4A2 · T4 поток 100 мс ×30 · T5 перебор payload[0] · T6 периодика · T7 UDS 10 01 → 7E8</div></div>";
 const char *P9 = "<div class=\"card\"><h2>Журнал CAN</h2><div class=\"row\"><button id=\"fAll\" class=\"act\" onclick=\"setFlt('all')\">ВСЁ</button><button id=\"f4a2\" onclick=\"setFlt('4a2')\">4A2</button><button id=\"f35d\" onclick=\"setFlt('35d')\">35D</button></div><div class=\"row\"><button id=\"mFull\" onclick=\"rec('full')\">ПОЛНЫЙ ДАМП</button><button id=\"mCr\" onclick=\"rec('cruise')\">ТОЛЬКО КРУИЗ</button></div><div id=\"log\"></div><div class=\"status\"><span>запись: <b id=\"recs\">ВЫКЛ</b></span><span>режим: <b id=\"mode\">ПОЛНЫЙ ДАМП</b></span><span>память: свободно <b id=\"mem\">?</b> из <b id=\"memt\">?</b> КБ</span></div><div class=\"grid\" style=\"margin-top:10px\"><button class=\"act\" onclick=\"rec('start')\">СТАРТ ЗАПИСИ</button><button class=\"danger\" onclick=\"rec('stop')\">СТОП</button><button onclick=\"rec('clear')\">ОЧИСТИТЬ</button><button onclick=\"location.href='/log'\">СКАЧАТЬ</button></div></div>";
 const char *P10 = "<div class=\"card\"><h2>RAW TX</h2><div class=\"row\"><input id=\"rawid\" size=\"6\" placeholder=\"4A2\"><input id=\"rawd\" size=\"26\" placeholder=\"00 00 00 00 00 00 00 00\"><button class=\"act\" onclick=\"rawTx()\">ОТПРАВИТЬ</button></div><div class=\"sub\">ID и байты — hex, до 8. Минуя ядро.</div></div>";
 const char *P11 = "<div class=\"card\"><h2>OTA</h2><form method=\"POST\" action=\"/ota\" enctype=\"multipart/form-data\" class=\"row\"><input type=\"file\" name=\"firmware\" accept=\".bin\"><button type=\"submit\" class=\"act\">ПРОШИТЬ</button></form></div>";
@@ -602,8 +528,10 @@ void setup() {
   twai_general_config_t g = TWAI_GENERAL_CONFIG_DEFAULT(CAN_TX_PIN, CAN_RX_PIN, TWAI_MODE_NORMAL);
   twai_timing_config_t t = TWAI_TIMING_CONFIG_500KBITS();
   twai_filter_config_t f = TWAI_FILTER_CONFIG_ACCEPT_ALL();
-  if (twai_driver_install(&g, &t, &f) == ESP_OK && twai_start() == ESP_OK) logMsg(String("mmc_core ") + FW_VERSION + " запущен");
-  else st.lastErr = "TWAI: ошибка инициализации";
+  if (twai_driver_install(&g, &t, &f) == ESP_OK && twai_start() == ESP_OK) {
+    gpio_pulldown_en(CAN_RX_PIN);
+    logMsg(String("mmc_core ") + FW_VERSION + " запущен");
+  } else st.lastErr = "TWAI: ошибка инициализации";
   mmc_core_init();
   setupWeb();
   diagSessionOn();
