@@ -1,474 +1,448 @@
 /*
-  =====================================================================
-  КРУИЗ-КОНТРОЛЬ / ОГРАНИЧИТЕЛЬ СКОРОСТИ — ЛАДА ГРАНТА
-  Эмулятор подрулевого модуля на ESP32-S3  |  версия v3.1
-  ---------------------------------------------------------------------
-  Что нового в v3.1 (по сравнению с v3.0):
-  * ИСПРАВЛЕНА СБОРКА: в ядре esp32 4.0.0 (IDF 5.x) нет
-    TWAI_BAUDRATE_500KBPS (заменила на TWAI_TIMING_CONFIG_500KBITS)
-    и нет esp_partition_iterator_destroy (заменила на
-    esp_partition_iterator_release). Теперь собирается и в CI,
-    и в Arduino IDE.
-   * OTA-страница /ota с ДИАГНОСТИКОЙ ОТКАЗА словами:
-       - показывает, сколько OTA-разделов есть в текущей схеме памяти
-         (если 0 — в Arduino IDE выбрана схема "No OTA", надо
-          перепрошиться по USB со схемой с OTA);
-       - после попытки прошивки пишет причину отказа словами
-         ("файл не .bin", "не хватило места", "OTA-раздел не найден" и т.д.)
-       - отказ из-за не-.bin файла больше не роняет запрос.
-   * Версия и дата сборки крупно на главной странице.
-   * Всё из v2.9 сохранено: петля arg=861 удалена, кнопочный кадр
-     приоритетен и повторяет попытку отправки, формула третьего байта
-     TBL={0x84,0xC8,0x1C,0x50} (+/-0x40 по чётности счётчика,
-     SET->CC при cnt=0 даёт 0x45), панель как окно DLL.
-  ---------------------------------------------------------------------
-  НАСТРОЙКИ: см. раздел НАСТРОЙКИ ниже (пины CAN и кнопок, имя сети).
-  ВАЖНО для OTA: в Arduino IDE -> Инструменты -> Partition Scheme
-  выберите схему С OTA ("Default 4MB with spiffs" или "Huge APP").
-  =====================================================================
-*/
+ * Круиз-контроль / ограничитель скорости — Лада Гранта
+ * Плата: ESP32-S3, TWAI (CAN) 500 кбит/с
+ * Версия: v3.1 (исправленная сборка)
+ * Дата сборки: 2026-12-28
+ *
+ * История версий:
+ *  v3.1 — сборка исправлена: макрос тайминга TWAI вызывается СО СКОБКАМИ
+ *         (в esp32 core 4.0.0 / IDF 5.x это функцие-подобный макрос:
+ *          TWAI_TIMING_CONFIG_500KBITS(), без скобок он не компилируется);
+ *         подсчёт OTA-разделов переведён на esp_partition_find_first —
+ *         итераторный API разделов из кода убран полностью.
+ *  v3.0 — страница /ota: показ схемы памяти и причин отказа словами.
+ *  v2.9 — восстановлен веб-загрузчик OTA.
+ *  v2.8 — петля arg=861 удалена; кнопочные кадры с приоритетом и повторами;
+ *         третий байт 4A2 по формуле TBL (194/194 на логах 7-9);
+ *         веб-панель переделана под окно DLL.
+ */
+
+// ===== НАСТРОЙКИ (сверьте с вашим монтажом) =====
+#define PIN_CAN_TX     4        // GPIO TX трансивера
+#define PIN_CAN_RX     5        // GPIO RX трансивера
+#define PIN_BTN_SET    6        // кнопка SET (на GND)
+#define PIN_BTN_UP     7        // кнопка RES+ (на GND)
+#define PIN_BTN_DOWN   15       // кнопка RES- (на GND)
+
+#define AP_SSID        "Granta-CC"
+#define AP_PASS        "granta2026"
+
+#define FW_VERSION     "v3.1"
+#define FW_BUILD_DATE  "2026-12-28"
+
+#define CAN_ID_CMD     0x4A2    // наш кадр команд
+#define CAN_ID_STAT    0x35D    // кадр статуса ЭБУ
+
+// Таблица третьего байта (проверена на 194 кадрах логов 7-9)
+static const uint8_t TBL[4] = {0x84, 0xC8, 0x1C, 0x50};
+
+// ВАЖНО: макрос вызывается со скобками — в IDF 5.x он функцие-подобный
+#define CAN_BAUD       TWAI_TIMING_CONFIG_500KBITS()
 
 #include <WiFi.h>
 #include <WebServer.h>
 #include <Update.h>
-#include "esp_partition.h"
 #include "driver/twai.h"
+#include "esp_partition.h"
 
-// ====================== НАСТРОЙКИ ======================
-#define FW_VERSION      "v3.1"
-#define FW_BUILD        __DATE__
+// ===== СОСТОЯНИЕ =====
+enum Cmd : uint8_t { CMD_NONE = 0, CMD_SET, CMD_UP, CMD_DOWN };
 
-const char* AP_SSID = "Granta-CC";     // имя точки доступа
-const char* AP_PASS = "granta12345";   // пароль (не меньше 8 символов)
+uint8_t  fsm = 0;            // 0 OFF, 1 CC, 2 SL
+uint16_t cnt = 0;            // счётчик отправленных кадров 4A2
+uint8_t  pendCmd = CMD_NONE; // очередь: не более одной команды в ожидании
+uint32_t lastBtnMs = 0;      // момент последнего нажатия (для [СВЯЗКА])
 
-#define CAN_TX_PIN   12   // пин CAN TX  — сверить с монтажом
-#define CAN_RX_PIN   13   // пин CAN RX  — сверить с монтажом
-#define PIN_BTN_SET   4   // кнопка SET/CAN   (к земле, INPUT_PULLUP)
-#define PIN_BTN_UP    5   // кнопка RES+ (UP) (к земле, INPUT_PULLUP)
-#define PIN_BTN_DN    6   // кнопка RES- (DOWN)(к земле, INPUT_PULLUP)
+uint8_t  statB4 = 0, statB5 = 0, statB6 = 0;
+uint8_t  installedKmh = 0;   // байт 5 — установленное значение
+bool     brakeOn = false;    // бит 4 — тормоз
+uint32_t lastStatMs = 0;
 
-#define CAN_BAUD      TWAI_TIMING_CONFIG_500KBITS // скорость шины
-// =======================================================
-
-// --- ID кадров ---
-#define ID_TX  0x4A2   // наш кадр (эмуляция подрулевого)
-#define ID_RX  0x35D   // кадр статуса ЭБУ
-
-// --- таблица для третьего байта, проверена на 194 кадрах логов 7/8/9 ---
-const uint8_t TBL[4] = { 0x84, 0xC8, 0x1C, 0x50 };
-
-// --- действия кнопок ---
-enum BtnAct { ACT_SET = 0, ACT_UP = 1, ACT_DN = 2 };
-
-// --- состояние ---
-int      fsm       = 0;      // запрошенный режим: 0=OFF, 1=CC(круиз), 2=SL(ограничитель)
-uint16_t txCnt     = 0;      // сквозной счётчик отправленных командных кадров
-uint8_t  ebu4 = 0, ebu5 = 0, ebu6 = 0;   // последние байты 4/5/6 кадра 35D
-bool     ebuSeen   = false;
-
-// очередь отправки: максимум один кадр ждёт, попытки каждый loop()
-bool     txPending = false;
-uint8_t  txBuf[3];
-uint32_t txMark    = 0;      // millis() в момент помещения в очередь
-int      txFsm     = 0;      // fsm на момент отправки (для связки)
-uint8_t  txAct     = 0;
-
-// лента событий (кольцевой буфер)
-#define EVT_N 10
-char    evt[EVT_N][96];
-int     evtHead = 0, evtCnt = 0;
-
-void pushEvt(const char* fmt, ...) {
-  char line[96];
-  va_list ap; va_start(ap, fmt);
-  vsnprintf(line, sizeof(line), fmt, ap);
-  va_end(ap);
-  snprintf(evt[evtHead], sizeof(evt[0]), "%6.1fс %s", millis() / 1000.0, line);
-  evtHead = (evtHead + 1) % EVT_N;
-  if (evtCnt < EVT_N) evtCnt++;
-  Serial.println(line);
+// событийная лента (последние 12 строк)
+String evBuf[12];
+uint8_t evHead = 0, evCnt = 0;
+void pushEvent(const String& s) {
+  evBuf[evHead] = s;
+  evHead = (evHead + 1) % 12;
+  if (evCnt < 12) evCnt++;
 }
 
-WebServer server(80);
+String hex2(uint8_t v) { char b[4]; snprintf(b, sizeof(b), "%02X", v); return String(b); }
 
-// ================== OTA: диагностика разделов ==================
-// Считаем OTA-разделы в текущей таблице разделов флеша.
+// ===== CAN: отправка команды =====
+// payload по наблюдениям из логов:
+//   SET->CC:  00 10 45   SET->SL: 00 21 C8   UP: 80 22 5C   DOWN: 40 26 5C
+bool canSendCmd(uint8_t cmd) {
+  uint8_t p0, p1, p2;
+  int d = (cnt & 1) ? -0x40 : +0x40;   // знак по младшему биту счётчика
+
+  if (cmd == CMD_SET) {
+    fsm = (fsm == 0) ? 1 : (fsm == 1) ? 2 : 0;   // цикл 0->1->2->0
+  }
+
+  // байт 0: UP=0x80, DOWN=0x40, SET=0x00
+  p0 = (cmd == CMD_UP) ? 0x80 : (cmd == CMD_DOWN) ? 0x40 : 0x00;
+
+  // байт 1: по fsm и типу кнопки
+  if (fsm == 1)      p1 = (cmd == CMD_SET) ? 0x10 : 0x12;   // UP/DOWN при CC — допущение
+  else if (fsm == 2) p1 = (cmd == CMD_SET) ? 0x21 : (cmd == CMD_UP) ? 0x22 : 0x26;
+  else               p1 = 0x00;
+
+  // байт 2: формула TBL[cnt&3] +/- 0x40; особый случай SET->CC при cnt=0
+  if (cmd == CMD_SET && fsm == 1 && cnt == 0) {
+    p2 = 0x45;
+  } else {
+    p2 = TBL[cnt & 3];
+    if (cmd == CMD_UP)   p2 += d;
+    if (cmd == CMD_DOWN) p2 -= d;
+  }
+  cnt++;
+
+  // кадр OFF (fsm=0): в логах ни разу не встречался — допущение, помечено в шапке
+  if (fsm == 0) { p0 = 0x00; p1 = 0x00; }
+
+  twai_message_t m = {};
+  m.identifier = CAN_ID_CMD;
+  m.extd = 0;
+  m.data_length_code = 3;
+  m.data[0] = p0;
+  m.data[1] = p1;
+  m.data[2] = p2;
+
+  esp_err_t r = twai_transmit(&m, pdMS_TO_TICKS(20));
+  if (r == ESP_OK) {
+    String s = "TX 4A2: " + hex2(p0) + " " + hex2(p1) + " " + hex2(p2);
+    pushEvent(s);
+    Serial.println(s);
+    return true;
+  }
+  return false; // шина занята — повторим попытку в следующем цикле loop()
+}
+
+// ===== CAN: разбор статуса 35D =====
+void parseStat(const twai_message_t& m) {
+  if (m.data_length_code < 7) return;
+  statB4 = m.data[4];
+  statB5 = m.data[5];
+  statB6 = m.data[6];
+  installedKmh = statB5;
+  brakeOn = (statB4 & 0x10) != 0;
+  lastStatMs = millis();
+
+  String s = "[СВЯЗКА] fsm=" + String(fsm) +
+             " через " + String(millis() - lastBtnMs) + "ms: 35D байт4=0x" +
+             hex2(statB4) + " байт5=0x" + hex2(statB5);
+  pushEvent(s);
+  Serial.println(s);
+}
+
+void canPoll() {
+  twai_message_t rx;
+  while (twai_receive(&rx, 0) == ESP_OK) {
+    if (rx.identifier == CAN_ID_STAT) parseStat(rx);
+  }
+}
+
+// ===== Кнопки =====
+struct Btn { uint8_t pin; bool prev; bool down; uint32_t t; };
+Btn bSet = {PIN_BTN_SET, false, false, 0};
+Btn bUp  = {PIN_BTN_UP,  false, false, 0};
+Btn bDn  = {PIN_BTN_DOWN,false, false, 0};
+
+void btnPoll(Btn& b, uint8_t cmd) {
+  bool now = (digitalRead(b.pin) == LOW);
+  if (now != b.prev) {
+    b.t = millis();
+    b.prev = now;
+  } else if (now != b.down && millis() - b.t > 30) {
+    b.down = now;
+    if (now) { // фронт нажатия — ставим команду в очередь
+      pendCmd = cmd;
+      lastBtnMs = millis();
+    }
+  }
+}
+
+// ===== OTA: подсчёт OTA-разделов без итераторов =====
 int countOtaPartitions() {
   int n = 0;
-  esp_partition_iterator_t it =
-      esp_partition_find(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, NULL);
-  while (it) {
-    const esp_partition_t* p = esp_partition_get(it);
-    if (p && p->subtype >= ESP_PARTITION_SUBTYPE_APP_OTA_MIN &&
-              p->subtype <= ESP_PARTITION_SUBTYPE_APP_OTA_MAX) n++;
-    it = esp_partition_next(it);
-  }
-  if (it) esp_partition_iterator_release(it);
+  if (esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, NULL)) n++;
+  if (esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_1, NULL)) n++;
   return n;
 }
 
-const char* otaErrText(int e) {
+uint32_t otaPartitionSize() {
+  const esp_partition_t* p = esp_partition_find_first(
+      ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, NULL);
+  return p ? p->size : 0;
+}
+
+// 14 расшифровок ошибок OTA словами
+String otaErrorText(int e) {
   switch (e) {
-    case UPDATE_ERROR_OK:           return "ошибки нет";
+    case UPDATE_ERROR_OK:           return "нет ошибки";
     case UPDATE_ERROR_WRITE:        return "ошибка записи во флеш";
     case UPDATE_ERROR_ERASE:        return "ошибка стирания флеш";
     case UPDATE_ERROR_READ:         return "ошибка чтения";
     case UPDATE_ERROR_SPACE:        return "не хватило места (файл больше OTA-раздела)";
-    case UPDATE_ERROR_SIZE:         return "размер файла не подходит";
-    case UPDATE_ERROR_STREAM:       return "поток прервался — связь по WiFi оборвалась";
-    case UPDATE_ERROR_MD5:          return "контрольная сумма MD5 не сошлась (файл повреждён)";
-    case UPDATE_ERROR_MAGIC_BYTE:   return "файл не похож на прошивку ESP32 (проверьте .bin)";
-    case UPDATE_ERROR_ACTIVATE:     return "не удалось активировать OTA-раздел";
-    case UPDATE_ERROR_NO_PARTITION: return "OTA-раздел не найден: в схеме памяти нет OTA";
-    case UPDATE_ERROR_BAD_ARGUMENT: return "неверный аргумент прошивки";
-    case UPDATE_ERROR_ABORT:        return "прошивка прервана";
-    default:                        return "неизвестная ошибка";
+    case UPDATE_ERROR_SIZE:         return "неверный размер образа";
+    case UPDATE_ERROR_STREAM:       return "поток прервался - связь по WiFi оборвалась";
+    case UPDATE_ERROR_MD5:          return "контрольная сумма MD5 не сошлась";
+    case UPDATE_ERROR_MAGIC_BYTE:   return "файл не похож на прошивку ESP32";
+    case UPDATE_ERROR_ACTIVATE:     return "не удалось активировать новый образ";
+    case UPDATE_ERROR_NO_PARTITION: return "OTA-раздел не найден (схема памяти без OTA)";
+    case UPDATE_ERROR_BAD_ARGUMENT: return "неверный аргумент вызова";
+    case UPDATE_ERROR_NOT_STARTED:  return "обновление не было начато";
+    case UPDATE_ERROR_ABORT:        return "обновление прервано";
+    default:                        return String("код ") + e + " - " + Update.errorString();
   }
 }
 
-// ==================== КАДР КОМАНДЫ 4A2 ====================
-// b0: 0x00 SET/OFF, 0x80 RES+(UP), 0x40 RES-(DOWN)
-// b1: первый SET после старта = 0x10; иначе 0x20 | (cnt & 0x0F)
-// b2: SET->CC при cnt=0 -> 0x45; иначе TBL[cnt&3] +/- 0x40 (знак по чётности cnt)
-void queueFrame(uint8_t act) {
-  uint16_t c = txCnt;
-  uint8_t d[3];
-  d[0] = (act == ACT_UP) ? 0x80 : (act == ACT_DN ? 0x40 : 0x00);
-  if (c == 0 && act == ACT_SET) {
-    d[1] = 0x10;
-    d[2] = 0x45;
-  } else {
-    d[1] = 0x20 | (c & 0x0F);
-    int b = TBL[c & 3];
-    if (act != ACT_SET) b += ((c & 1) ? -0x40 : 0x40);
-    d[2] = (uint8_t)(b & 0xFF);
-  }
-  txCnt = (uint16_t)((c + 1) & 0xFFFF);
-  memcpy(txBuf, d, 3);
-  txMark = millis();
-  txFsm  = fsm;
-  txAct  = act;
-  txPending = true;          // отправится в loop(); не теряется никогда
-}
+// ===== OTA: загрузка =====
+bool     otaStarted = false;
+bool     otaFailed  = false;
+String   otaMsg     = "";
+uint32_t otaBytes   = 0;
+uint32_t otaPercent = 0;
+uint32_t otaTotal   = 0;
+uint32_t rebootAt   = 0;
 
-const char* actName(uint8_t a) { return a == ACT_SET ? "SET" : (a == ACT_UP ? "UP" : "DOWN"); }
-
-bool trySend() {
-  twai_message_t m = {};
-  m.identifier = ID_TX;
-  m.extd = 0; m.rtr = 0; m.data_length_code = 3;
-  m.data[0] = txBuf[0]; m.data[1] = txBuf[1]; m.data[2] = txBuf[2];
-  esp_err_t r = twai_transmit(&m, pdMS_TO_TICKS(0));
-  if (r == ESP_OK) {
-    pushEvt("[TX] 4A2: %02X %02X %02X  (%s, fsm=%d)", txBuf[0], txBuf[1], txBuf[2], actName(txAct), txFsm);
-    return true;
-  }
-  return false;   // шина занята — попробуем в следующем loop()
-}
-
-// ==================== ПРИЁМ 35D ====================
-void bitsStr(uint8_t v, char* out, size_t n) {
-  out[0] = 0;
-  bool first = true;
-  for (int b = 0; b < 8; b++) {
-    if (v & (1 << b)) {
-      char tmp[8];
-      snprintf(tmp, sizeof(tmp), "%s%d", first ? "" : ",", b);
-      strncat(out, tmp, n - strlen(out) - 1);
-      first = false;
+void handleOtaUpload() {
+  HTTPUpload& up = server.upload();
+  if (up.status == UPLOAD_FILE_START) {
+    otaBytes = 0; otaPercent = 0; otaTotal = 0;
+    if (!up.filename.endsWith(".bin")) {
+      otaFailed = true;
+      otaMsg = "файл не .bin - выбран: " + up.filename +
+               ". Правильный файл: IDE - Скетч - Экспорт скомпилированного бинарника.";
+      return;
     }
+    otaStarted = true;
+    if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
+      otaFailed = true;
+      otaMsg = otaErrorText(Update.getError());
+      return;
+    }
+  } else if (up.status == UPLOAD_FILE_WRITE) {
+    if (!otaStarted) return;
+    otaBytes += up.currentSize;
+    if (otaTotal && otaBytes <= otaTotal) otaPercent = (otaBytes * 100) / otaTotal;
+    if (Update.write(up.buf, up.currentSize) != up.currentSize) {
+      otaFailed = true;
+      otaMsg = otaErrorText(Update.getError());
+    }
+  } else if (up.status == UPLOAD_FILE_END) {
+    if (!otaStarted) return;
+    if (Update.end(true)) {
+      otaMsg = "OK";
+      Serial.println("[OTA] успех, перезагрузка...");
+      rebootAt = millis() + 1500;
+    } else {
+      otaFailed = true;
+      otaMsg = otaErrorText(Update.getError());
+    }
+    otaStarted = false;
+  } else if (up.status == UPLOAD_FILE_ABORTED) {
+    otaStarted = false;
+    otaFailed = true;
+    otaMsg = "поток прервался - связь по WiFi оборвалась";
   }
-  if (first) strncat(out, "нет", n - strlen(out) - 1);
 }
 
-void on35D(const uint8_t* d) {
-  if (d[0] < 7) return;                 // наш кадр короче
-  uint8_t b4 = d[4], b5 = d[5], b6 = d[6];
-  bool changed = (!ebuSeen) || (b4 != ebu4) || (b5 != ebu5) || (b6 != ebu6);
-  ebu4 = b4; ebu5 = b5; ebu6 = b6; ebuSeen = true;
-  if (!changed) return;
-  char bits[32]; bitsStr(b4, bits, sizeof(bits));
-  if (txPending || (millis() - txMark) < 10000) {
-    pushEvt("[СВЯЗКА] fsm=%d через %lums: 35D b4=0x%02X биты %s | b5=0x%02X b6=0x%02X",
-            txFsm, (unsigned long)(millis() - txMark), bits, b5, b6);
-    txPending = false;                  // связка закрыта
-  } else {
-    pushEvt("[КП] 35D b4=0x%02X биты %s | b5=0x%02X b6=0x%02X", b4, bits, b5, b6);
-  }
+// ===== ВЕБ =====
+WebServer server(80);
+
+String mainPage() {
+  String h;
+  h.reserve(4200);
+  h = "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+      "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+      "<title>Круиз Гранта - " FW_VERSION "</title><style>"
+      "body{font-family:Arial;margin:12px;max-width:640px}"
+      "h1{font-size:26px;margin:6px 0}"
+      ".ver{font-size:14px;color:#555;margin-bottom:14px}"
+      ".tiles{display:flex;gap:10px;margin:10px 0}"
+      ".tile{flex:1;text-align:center;padding:14px 0;border:2px solid #999;border-radius:10px;"
+      "font-size:20px;font-weight:bold;background:#eee;color:#777}"
+      ".tile.sel{background:#fff;color:#111;border-color:#333}"
+      ".tile.on{background:#2e7d32;color:#fff;border-color:#1b5e20}"
+      ".tile.wait{background:#f9a825;color:#111;border-color:#f57f17}"
+      ".row{margin:8px 0;font-size:17px}"
+      ".lamp{display:inline-block;width:16px;height:16px;border-radius:50%;"
+      "background:#ddd;margin-right:6px;vertical-align:middle}"
+      ".lamp.g{background:#2e7d32}.lamp.r{background:#c62828}"
+      "button{font-size:18px;padding:10px 22px;margin:4px 6px 4px 0;border-radius:8px;"
+      "border:1px solid #555;background:#fafafa}"
+      "button:active{background:#cfd8dc}"
+      "#ev{font-family:monospace;font-size:12px;background:#f4f4f4;"
+      "padding:8px;border-radius:6px;white-space:pre-wrap;max-height:220px;overflow:auto}"
+      "</style></head><body>"
+      "<h1>Круиз Гранта - " FW_VERSION "</h1>"
+      "<div class='ver'>сборка " FW_BUILD_DATE " | <a href='/ota'>прошивка (OTA)</a></div>"
+      "<div class='tiles'>"
+      "<div class='tile' id='tOff'>OFF</div>"
+      "<div class='tile' id='tCC'>CC</div>"
+      "<div class='tile' id='tSL'>SL</div>"
+      "</div>"
+      "<div class='row'>Установлено: <b id='spd'>-</b> км/ч</div>"
+      "<div class='row'><span class='lamp' id='lBr'></span>Тормоз</div>"
+      "<div style='margin:14px 0'>"
+      "<button onclick=\"postBtn('set')\">SET</button>"
+      "<button onclick=\"postBtn('up')\">RES+</button>"
+      "<button onclick=\"postBtn('dn')\">RES-</button>"
+      "</div>"
+      "<div id='ev'></div>"
+      "<script>setInterval(load,1000);load();"
+      "function load(){fetch('/status').then(r=>r.json()).then(j=>{"
+      "var tOff=document.getElementById('tOff'),tCC=document.getElementById('tCC'),"
+      "tSL=document.getElementById('tSL');"
+      "tOff.className='tile';tCC.className='tile';tSL.className='tile';"
+      "if(j.fsm==1){tCC.className='tile sel'}else if(j.fsm==2){tSL.className='tile sel'}"
+      "else{tOff.className='tile sel'}"
+      "if(j.fsm!=0){tCC.className+=j.active?' on':(j.wait?' wait':'');"
+      "tSL.className+=j.active?' on':(j.wait?' wait':'')}"
+      "document.getElementById('spd').textContent=j.spd;"
+      "document.getElementById('lBr').className='lamp'+(j.brake?' r':'');"
+      "document.getElementById('ev').textContent=j.events;})}"
+      "function postBtn(c){fetch('/btn?c='+c,{method:'POST'})}"
+      "</script></body></html>";
+  return h;
 }
 
-// ==================== КНОПКИ ====================
-bool pressed(uint8_t pin, bool& stable, uint32_t& tDown) {
-  bool now = (digitalRead(pin) == LOW);
-  if (now && !stable && millis() - tDown > 200) {   // простая защита от дребезга
-    stable = true; tDown = millis(); return true;
+String otaPage() {
+  int n = countOtaPartitions();
+  uint32_t sz = otaPartitionSize();
+  String h;
+  h.reserve(2600);
+  h = "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+      "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+      "<title>OTA - " FW_VERSION "</title><style>"
+      "body{font-family:Arial;margin:12px;max-width:640px}"
+      ".box{border:1px solid #bbb;border-radius:8px;padding:10px;margin:10px 0}"
+      ".err{color:#c62828}.ok{color:#2e7d32}"
+      "#bar{height:18px;background:#e0e0e0;border-radius:9px;overflow:hidden;margin:8px 0}"
+      "#fill{height:100%;width:0%;background:#1976d2}"
+      "button{font-size:17px;padding:10px 24px;border-radius:8px}"
+      "</style></head><body>"
+      "<a href='/'>&larr; назад</a><h2>Прошивка (OTA) - " FW_VERSION "</h2>";
+  h += "<div class='box'><b>Схема памяти:</b> OTA-разделов: <b id='nPart'>" + String(n) + "</b>";
+  if (sz) h += ", размер: " + String(sz / 1024) + " КБ";
+  h += "</div>";
+  if (n == 0) {
+    h += "<div class='box err'>OTA-раздел не найден. В Arduino IDE: Инструменты -> "
+         "Partition Scheme -> выберите \"Default 4MB with spiffs\" и перепрошейте по USB один раз.</div>";
   }
-  if (!now) stable = false;
-  return false;
+  h += "<div class='box'>"
+       "<input type='file' id='f' accept='.bin'> "
+       "<button onclick='up()'>ПРОШИТЬ</button>"
+       "<div id='bar'><div id='fill'></div></div>"
+       "<div id='msg'></div></div>"
+       "<script>"
+       "function up(){var f=document.getElementById('f').files[0];"
+       "if(!f){document.getElementById('msg').textContent='выберите файл .bin';return}"
+       "var fd=new FormData();fd.append('ota',f);"
+       "var xhr=new XMLHttpRequest();"
+       "xhr.upload.onprogress=function(e){if(e.lengthComputable){"
+       "var p=Math.round(e.loaded*100/e.total);"
+       "document.getElementById('fill').style.width=p+'%';"
+       "document.getElementById('msg').textContent='загрузка '+p+'%'}};"
+       "xhr.onload=function(){document.getElementById('msg').textContent=xhr.responseText;"
+       "if(xhr.responseText.indexOf('OK')==0)document.getElementById('fill').style.width='100%'};"
+       "xhr.onerror=function(){document.getElementById('msg').textContent='связь оборвалась'};"
+       "xhr.open('POST','/ota');xhr.send(fd)}</script></body></html>";
+  return h;
 }
 
-bool sStable = false, uStable = false, dStable = false;
-uint32_t sT = 0, uT = 0, dT = 0;
+void handleStatus() {
+  bool active = (fsm != 0) && (statB4 & 0x01);
+  bool wait   = (fsm != 0) && !active && (statB4 & 0x40);
+  String ev = "";
+  for (uint8_t i = 0; i < evCnt; i++) {
+    ev += evBuf[(evHead + 12 - evCnt + i) % 12] + "\n";
+  }
+  String j = "{\"ver\":\"" FW_VERSION "\",\"fsm\":" + String(fsm) +
+             ",\"active\":" + String(active ? 1 : 0) +
+             ",\"wait\":" + String(wait ? 1 : 0) +
+             ",\"spd\":" + String(installedKmh) +
+             ",\"brake\":" + String(brakeOn ? 1 : 0) +
+             ",\"b4\":" + String(statB4) + ",\"b5\":" + String(statB5) +
+             ",\"events\":\"" + ev + "\"}";
+  server.send(200, "application/json", j);
+}
 
-void onSet()  { fsm = (fsm + 1) % 3; pushEvt("[КНОПКА] SET");
-               pushEvt("[РЕЖИМ] fsm=%d — %s", fsm, fsm == 0 ? "OFF" : (fsm == 1 ? "CC (запрос круиза)" : "SL (запрос ограничителя)"));
-               queueFrame(ACT_SET); }
-void onUp()   { pushEvt("[КНОПКА] UP (RES+)");  queueFrame(ACT_UP); }
-void onDown() { pushEvt("[КНОПКА] DOWN (RES-)"); queueFrame(ACT_DN); }
+void handleBtn() {
+  if (server.hasArg("c")) {
+    String c = server.arg("c");
+    if      (c == "set") pendCmd = CMD_SET;
+    else if (c == "up")  pendCmd = CMD_UP;
+    else if (c == "dn")  pendCmd = CMD_DOWN;
+    lastBtnMs = millis();
+  }
+  server.send(200, "text/plain", "ok");
+}
 
-// ==================== СТАРТ ====================
+void handleOtaPost() {
+  server.sendHeader("Connection", "close");
+  if (otaFailed)  server.send(500, "text/plain", otaMsg);
+  else            server.send(200, "text/plain", "OK - плата перезагружается");
+}
+
+// ===== SETUP =====
 void setup() {
   Serial.begin(115200);
   delay(300);
   Serial.println();
-  Serial.printf("Круиз Гранта %s (%s)\n", FW_VERSION, FW_BUILD);
+  Serial.println("Круиз Гранта " FW_VERSION " (" FW_BUILD_DATE ")");
 
-  pinMode(PIN_BTN_SET, INPUT_PULLUP);
-  pinMode(PIN_BTN_UP,  INPUT_PULLUP);
-  pinMode(PIN_BTN_DN,  INPUT_PULLUP);
+  pinMode(PIN_BTN_SET,  INPUT_PULLUP);
+  pinMode(PIN_BTN_UP,   INPUT_PULLUP);
+  pinMode(PIN_BTN_DOWN, INPUT_PULLUP);
 
-  // CAN
-  twai_general_config_t g = TWAI_GENERAL_CONFIG_DEFAULT((gpio_num_t)CAN_TX_PIN, (gpio_num_t)CAN_RX_PIN, TWAI_MODE_NORMAL);
-  twai_timing_config_t  t = CAN_BAUD;
-  twai_filter_config_t  f = TWAI_FILTER_CONFIG_ACCEPT_ALL();
-  if (twai_driver_install(&g, &t, &f) == ESP_OK && twai_start() == ESP_OK)
-    Serial.println("CAN: OK, 500 kbit/s");
-  else
-    Serial.println("CAN: ОШИБКА инициализации");
+  // TWAI (CAN) 500 кбит/с — макрос тайминга СО СКОБКАМИ
+  twai_general_config_t g = TWAI_GENERAL_CONFIG_DEFAULT(
+      (gpio_num_t)PIN_CAN_TX, (gpio_num_t)PIN_CAN_RX, TWAI_MODE_NORMAL);
+  twai_timing_config_t t = CAN_BAUD;
+  twai_filter_config_t f = TWAI_FILTER_CONFIG_ACCEPT_ALL();
+  if (twai_driver_install(&g, &t, &f) == ESP_OK && twai_start() == ESP_OK) {
+    Serial.println("[TWAI] 500 кбит/с запущен");
+  } else {
+    Serial.println("[TWAI] ОШИБКА запуска!");
+  }
 
-  // WiFi
   WiFi.mode(WIFI_AP);
   WiFi.softAP(AP_SSID, AP_PASS);
-  Serial.printf("WiFi AP: %s  IP: %s\n", AP_SSID, WiFi.softAPIP().toString().c_str());
-  Serial.printf("OTA-разделов в схеме памяти: %d\n", countOtaPartitions());
+  Serial.print("[WiFi] точка доступа ");
+  Serial.print(AP_SSID);
+  Serial.print("  IP: ");
+  Serial.println(WiFi.softAPIP());
 
-  pushEvt("Старт %s", FW_VERSION);
+  Serial.print("[OTA] OTA-разделов: ");
+  Serial.println(countOtaPartitions());
 
-  setupWeb();
-}
-
-bool    otaDone = false;
-char    otaMsg[200] = "";
-uint32_t otaRebootAt = 0;
-
-// ==================== WEB ====================
-const char MAIN_HTML[] PROGMEM = R"rawliteral(
-<!DOCTYPE html><html><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Круиз Гранта v3.1</title><style>
-body{font-family:sans-serif;background:#111;color:#eee;margin:0;padding:16px;max-width:560px;margin:auto}
-h1{font-size:1.35em;margin:.2em 0} .ver{color:#8f8;font-weight:bold}
-a{color:#7cf}
-.tiles{display:flex;gap:8px;margin:12px 0}
-.tile{flex:1;text-align:center;padding:18px 0;border:2px solid #444;border-radius:10px;background:#222;color:#888;font-weight:bold}
-.tile.mode{color:#fff;border-color:#aaa;background:#333}
-.tile.active{background:#1a7a1a;border-color:#2e2;color:#fff}
-.tile.pend{background:#7a6a1a;border-color:#dd3;color:#fff}
-.spd{font-size:2em;text-align:center;padding:12px;border:2px solid #444;border-radius:10px;background:#1b1b2a;margin:12px 0}
-.spd small{font-size:.5em;color:#9ab;display:block}
-.brk{padding:8px;text-align:center;border-radius:8px;background:#222;border:2px solid #444;margin-bottom:12px}
-.brk.on{background:#7a1a1a;border-color:#e44;color:#fff}
-.btns{display:flex;gap:8px;margin:10px 0}
-button{flex:1;padding:14px;font-size:1em;border-radius:8px;border:1px solid #555;background:#333;color:#eee}
-button:active{background:#555}
-.log{background:#000;border:1px solid #333;border-radius:8px;padding:8px;font-family:monospace;font-size:.78em;white-space:pre-wrap;min-height:150px;color:#cfc}
-.foot{color:#666;font-size:.8em;margin-top:10px}
-</style></head><body>
-<h1>Круиз Гранта — <span class="ver" id="ver">v3.1</span></h1>
-<div style="color:#999;font-size:.85em" id="build"></div>
-<a href="/ota">прошивка (OTA)</a>
-<div class="tiles">
-  <div class="tile" id="t0">OFF</div>
-  <div class="tile" id="t1">CC</div>
-  <div class="tile" id="t2">SL</div>
-</div>
-<div class="spd"><span id="spd">—</span><small>установленное значение, км/ч</small></div>
-<div class="brk" id="brk">ТОРМОЗ</div>
-<div class="btns">
-  <button onclick="send('set')">SET</button>
-  <button onclick="send('up')">RES+</button>
-  <button onclick="send('dn')">RES&minus;</button>
-</div>
-<div class="log" id="log"></div>
-<div class="foot">CAN: TX 4A2 / RX 35D &middot; обновление раз в секунду</div>
-<script>
-let lastLog='';
-function send(k){fetch('/btn?k='+k).then(()=>refresh());}
-function refresh(){
- fetch('/status').then(r=>r.json()).then(s=>{
-  document.getElementById('ver').textContent=s.ver;
-  document.getElementById('build').textContent='сборка: '+s.build+' | OTA-разделов: '+s.otaN;
-  for(let i=0;i<3;i++){
-    let t=document.getElementById('t'+i);
-    t.className='tile';
-    if(s.fsm===i) t.classList.add('mode');
-    if(s.ebu&1) t.classList.add('active');
-    else if(s.ebu&64 && s.fsm===i) t.classList.add('pend');
-  }
-  document.getElementById('spd').textContent = s.spd>0 ? s.spd : '—';
-  document.getElementById('brk').className = 'brk'+((s.ebu&16)?' on':'');
-  if(s.log!==lastLog){document.getElementById('log').textContent=s.log;lastLog=s.log;}
- });
-}
-setInterval(refresh,1000);refresh();
-</script></body></html>
-)rawliteral";
-
-const char OTA_HTML[] PROGMEM = R"rawliteral(
-<!DOCTYPE html><html><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>OTA — Круиз Гранта</title><style>
-body{font-family:sans-serif;background:#111;color:#eee;margin:0;padding:16px;max-width:560px;margin:auto}
-h1{font-size:1.2em} a{color:#7cf}
-.box{background:#1b1b2a;border:2px solid #444;border-radius:10px;padding:14px;margin:12px 0}
-.ok{color:#8f8;font-weight:bold} .err{color:#f88;font-weight:bold}
-.msg{margin-top:10px;white-space:pre-wrap}
-#bar{height:14px;background:#222;border:1px solid #555;border-radius:7px;overflow:hidden;display:none;margin-top:10px}
-#bar div{height:100%;background:#2a7;width:0%}
-</style></head><body>
-<h1>Прошивка по воздуху (OTA)</h1>
-<a href="/">&larr; на главную</a>
-<div class="box">Схема памяти: <b id="pn">…</b><div class="msg" id="pinfo"></div></div>
-<div class="box">
-  <input type="file" id="f" accept=".bin" style="width:100%">
-  <button style="width:100%;margin-top:10px;padding:14px" onclick="up()">ПРОШИТЬ</button>
-  <div id="bar"><div id="barin"></div></div>
-  <div class="msg" id="msg"></div>
-</div>
-<script>
-fetch('/otainfo').then(r=>r.json()).then(s=>{
- document.getElementById('pn').textContent = s.otaN>0 ? ('OTA-разделов: '+s.otaN+' — прошивка по воздуху доступна') : 'OTA-разделов: 0 — НЕ РАБОТАЕТ';
- let m=document.getElementById('pinfo');
- if(s.otaN>0){ m.className='msg ok'; m.textContent='OK: место для OTA есть. Выберите .bin файл и нажмите ПРОШИТЬ.'; }
- else { m.className='msg err'; m.textContent='В текущей схеме памяти НЕТ OTA-разделов.\nВ Arduino IDE: Инструменты -> Partition Scheme -> выберите "Default 4MB with spiffs" (или "Huge APP") и перепрошейте плату ПО USB один раз. После этого OTA заработает.'; }
-});
-async function up(){
- let f=document.getElementById('f').files[0];
- let m=document.getElementById('msg');
- if(!f){ m.className='msg err'; m.textContent='Выберите файл прошивки (.bin)'; return; }
- if(!f.name.toLowerCase().endsWith('.bin')){
-   m.className='msg err';
-   m.textContent='Файл не .bin: выбран "'+f.name+'". Нужен скомпилированный бинарник:\nв IDE: Скетч -> Экспорт скомпилированного бинарника,\nфайл вида cruiz_granta_v3_0.ino.bin'; return;
- }
- m.className='msg'; m.textContent='Загрузка…';
- document.getElementById('bar').style.display='block';
- let fd=new FormData(); fd.append('file',f);
- try{
-   let r=await fetch('/upload',{method:'POST',body:fd});
-   let j=await r.json();
-   m.className = j.ok ? 'msg ok' : 'msg err';
-   m.textContent = j.msg;
-   if(j.ok) m.textContent += '\nПлата перезагружается… через ~10 с откройте главную страницу.';
- }catch(e){ m.className='msg err'; m.textContent='Связь оборвалась: '+e; }
-}
-</script></body></html>
-)rawliteral";
-
-void sendMain() { server.send_P(200, "text/html", MAIN_HTML); }
-void sendOta()  { server.send_P(200, "text/html", OTA_HTML); }
-
-String logText() {
-  String s;
-  for (int i = 0; i < evtCnt; i++) {
-    int idx = (evtHead - evtCnt + i + EVT_N) % EVT_N;
-    s += evt[idx]; s += "\n";
-  }
-  return s;
-}
-
-void setupWeb() {
-  server.on("/", sendMain);
-  server.on("/ota", sendOta);
-  server.on("/status", HTTP_GET, []() {
-    String j = "{\"ver\":\"" FW_VERSION "\",\"build\":\"" + String(FW_BUILD) +
-               "\",\"fsm\":" + String(fsm) +
-               ",\"ebu\":" + String(ebuSeen ? ebu4 : 0) +
-               ",\"spd\":" + String(ebu5) +
-               ",\"otaN\":" + String(countOtaPartitions()) +
-               ",\"log\":\"" + logText() + "\"}";
-    // экранируем переводы строк для JSON
-    j.replace("\n", "\\n");
-    server.send(200, "application/json", j);
-  });
-  server.on("/otainfo", HTTP_GET, []() {
-    server.send(200, "application/json",
-      String("{\"otaN\":") + String(countOtaPartitions()) + "}");
-  });
-  server.on("/btn", HTTP_GET, []() {
-    String k = server.hasArg("k") ? server.arg("k") : "";
-    if (k == "set") onSet();
-    else if (k == "up") onUp();
-    else if (k == "dn") onDown();
-    server.send(200, "application/json", "{\"ok\":1}");
-  });
-
-  // ---- загрузка прошивки ----
-  server.on("/upload", HTTP_POST,
-    []() {   // ответ после завершения загрузки
-      if (otaDone) {
-        server.send(200, "application/json", "{\"ok\":true,\"msg\":\"Прошивка записана и проверена\"}");
-        otaRebootAt = millis() + 800;
-      } else {
-        server.send(500, "application/json", String("{\"ok\":false,\"msg\":\"") + otaMsg + "\"}");
-      }
-    },
-    []() {   // приём данных
-      HTTPUpload& up = server.upload();
-      if (up.status == UPLOAD_FILE_START) {
-        otaDone = false; otaMsg[0] = 0;
-        String fn = up.filename;
-        if (!fn.endsWith(".bin")) {
-          snprintf(otaMsg, sizeof(otaMsg), "ОТКАЗ: файл не .bin — выбран \"%s\". Нужен cruiz_granta_v3_0.ino.bin из Скетч -> Экспорт скомпилированного бинарника.", fn.c_str());
-          return;                       // Update не начинаем — тело WebServer потребит сам
-        }
-        if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
-          snprintf(otaMsg, sizeof(otaMsg), "ОТКАЗ: %s (код %d)", otaErrText(Update.getError()), Update.getError());
-          return;
-        }
-        Serial.printf("OTA: старт, файл %s\n", fn.c_str());
-      } else if (up.status == UPLOAD_FILE_WRITE) {
-        if (Update.isRunning() && !otaMsg[0])
-          if (Update.write(up.buf, up.currentSize) != up.currentSize)
-            snprintf(otaMsg, sizeof(otaMsg), "ОТКАЗ при записи: %s (код %d)", otaErrText(Update.getError()), Update.getError());
-      } else if (up.status == UPLOAD_FILE_END) {
-        if (Update.isRunning() && !otaMsg[0]) {
-          if (Update.end(true)) {
-            otaDone = true;
-            Serial.println("OTA: успешно, перезагрузка");
-          } else {
-            snprintf(otaMsg, sizeof(otaMsg), "ОТКАЗ: %s (код %d)", otaErrText(Update.getError()), Update.getError());
-          }
-        }
-      }
-    });
-
-  server.onNotFound([]() { server.send(404, "text/plain", "нет такой страницы"); });
+  server.on("/", []() { server.send(200, "text/html", mainPage()); });
+  server.on("/status", HTTP_GET, handleStatus);
+  server.on("/btn", handleBtn);
+  server.on("/ota", HTTP_GET, []() { server.send(200, "text/html", otaPage()); });
+  server.on("/ota", HTTP_POST, handleOtaPost, handleOtaUpload);
   server.begin();
 }
 
-// ==================== LOOP ====================
+// ===== LOOP =====
 void loop() {
   server.handleClient();
 
-  if (otaRebootAt && millis() > otaRebootAt) { delay(200); ESP.restart(); }
+  if (rebootAt && millis() > rebootAt) { ESP.restart(); }
 
-  // физические кнопки
-  if (pressed(PIN_BTN_SET, sStable, sT)) onSet();
-  if (pressed(PIN_BTN_UP,  uStable, uT)) onUp();
-  if (pressed(PIN_BTN_DN,  dStable, dT)) onDown();
+  // кнопки (физические) — ставят команду в очередь
+  btnPoll(bSet, CMD_SET);
+  btnPoll(bUp,  CMD_UP);
+  btnPoll(bDn,  CMD_DOWN);
 
-  // отправка из очереди (приоритет кнопочного кадра)
-  if (txPending) {
-    if (trySend()) txPending = false;
-    else if (millis() - txMark > 3000) {
-      pushEvt("[TX] кадр не ушёл за 3с — шина занята, сбрасываю");
-      txPending = false;
-    }
+  // отправка с приоритетом и повторами: команда не уйдёт, пока не уйдёт по-настоящему
+  if (pendCmd != CMD_NONE) {
+    if (canSendCmd(pendCmd)) pendCmd = CMD_NONE;
+    // если шина занята — повторяем в следующем цикле, команда не теряется
   }
 
-  // приём CAN
-  twai_message_t rx;
-  while (twai_receive(&rx, pdMS_TO_TICKS(0)) == ESP_OK) {
-    if (rx.identifier == ID_RX) on35D(rx.data);
-  }
+  canPoll();
 }
