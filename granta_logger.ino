@@ -1,11 +1,11 @@
-
-/* КРУИЗ ГРАНТА v2.2 ТЕСТ — один файл, ESP32-S3, TWAI 500 кбит/с */
+/* КРУИЗ ГРАНТА v2.3 T2FIX — один файл, ESP32-S3, TWAI 500 кбит/с */
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WebServer.h>
 #include <Update.h>
 #include <LittleFS.h>
 #include <driver/twai.h>
+#include <driver/gpio.h>
 
 #define AP_SSID       "CanGR"
 #define AP_PASS       "granta2026"
@@ -16,7 +16,7 @@
 #define RAM_LOG_LINES 150
 #define FLUSH_INTERVAL 1000
 #define FLUSH_SIZE    1500
-#define FW_VERSION    "2.2-cruiz-f11-test"
+#define FW_VERSION    "2.3-cruiz-f11-t2fix"
 
 WebServer server(80);
 
@@ -42,6 +42,22 @@ uint32_t rxGarbageRun = 0;
 uint32_t rxValidTotal = 0;
 uint32_t rxRestartCount = 0;
 bool busOffWas = false;
+
+/* --- T2: контроль эха SELF --- */
+static uint8_t echoExpect[8];
+static volatile bool echoActive = false;
+static volatile bool echoSeen = false;
+
+static const char *twaiErrName(esp_err_t e) {
+  switch (e) {
+  case ESP_OK:              return "OK";
+  case ESP_ERR_INVALID_STATE: return "INVALID_STATE";
+  case ESP_ERR_NO_MEM:      return "NO_MEM";
+  case ESP_ERR_INVALID_ARG: return "INVALID_ARG";
+  case ESP_ERR_TIMEOUT:     return "TIMEOUT";
+  default:                  return "OTHER";
+  }
+}
 
 #define FSMQ_LEN 8
 uint32_t fsmQ[FSMQ_LEN];
@@ -220,6 +236,8 @@ void rxProcess(const twai_message_t &rx) {
     rxGarbageTotal++; if (++rxGarbageRun >= 30) twaiRestore("мусорный поток RX"); return;
   }
   rxGarbageRun = 0; rxValidTotal++;
+  if (echoActive && rx.identifier == 0x4A2 && rx.data_length_code == 8 &&
+      memcmp(rx.data, echoExpect, 8) == 0) echoSeen = true;
   logFrame("RX", rx.identifier, rx.data, rx.data_length_code);
   if (st.recording && st.modeFull) logFrame("RX", rx.identifier, rx.data, rx.data_length_code);
   if (rx.identifier == ID_LAMPS && rx.data_length_code >= 5) {
@@ -303,12 +321,21 @@ static void buildSpecFrame(uint8_t ad8v, uint8_t p1, uint8_t *f) {
 static void testLog(const String &s) { logMsg(String("[") + (tst.stage ? TST_NAMES[tst.stage] : "ТЕСТ") + "] " + s); }
 
 static bool twaiReinstallMode(twai_mode_t mode) {
-  twai_stop();
-  twai_driver_uninstall();
+  esp_err_t eStop = twai_stop();
+  esp_err_t eUn = twai_driver_uninstall();
+  if (eUn != ESP_OK) {
+    char l[96];
+    snprintf(l, sizeof(l), "[T2] reinstall: stop=%s uninstall=%s", twaiErrName(eStop), twaiErrName(eUn));
+    testLog(l);
+    // драйвер не снялся чисто — пробуем ещё раз
+    twai_stop();
+    if (twai_driver_uninstall() != ESP_OK) return false;
+  }
   twai_general_config_t g = TWAI_GENERAL_CONFIG_DEFAULT(CAN_TX_PIN, CAN_RX_PIN, mode);
   twai_timing_config_t t = TWAI_TIMING_CONFIG_500KBITS();
   twai_filter_config_t f = TWAI_FILTER_CONFIG_ACCEPT_ALL();
-  return twai_driver_install(&g, &t, &f) == ESP_OK && twai_start() == ESP_OK;
+  if (twai_driver_install(&g, &t, &f) != ESP_OK) return false;
+  return twai_start() == ESP_OK;
 }
 
 void testStart() { if (tst.stage) testStop(); tst = TestCtl(); tst.stage = TST_T1; tst.tNext = millis() + 3000; testLog("прогон T1"); }
@@ -333,45 +360,44 @@ void testTick() {
     } else testLog("не удалось получить статус TWAI");
     tst.stage = TST_T2; tst.step = 0; tst.tNext = millis() + 150; break;
   }
-  
-    case TST_T2: {
-  if (tst.step == 0) {
-    tst.step = 1;
-    buildSpecFrame(0, 0x01, echoExpect);
-    echoSeen = false; echoActive = true;
-    if (!twaiReinstallMode(TWAI_MODE_NO_ACK)) {
-      testLog("T2 FAIL: не сменить режим (детали — в строке reinstall выше)");
-      twaiReinstallMode(TWAI_MODE_NORMAL); tst.stage = 0; tst.stat = "T2 FAIL"; break;
-    }
-    gpio_pulldown_en(CAN_RX_PIN);   // фикс из esp-idf#12508
-    twai_message_t m = {}; m.identifier = 0x4A2; m.data_length_code = 8;
-    memcpy(m.data, echoExpect, 8); m.flags = TWAI_MSG_FLAG_SELF;
-    esp_err_t eTx = twai_transmit(&m, pdMS_TO_TICKS(50));
-    if (eTx != ESP_OK) {
-      testLog(String("T2 FAIL: transmit=") + twaiErrName(eTx));
-      twaiReinstallMode(TWAI_MODE_NORMAL); tst.stage = 0; tst.stat = "T2 FAIL"; break;
-    }
-    testLog("петля: NO_ACK+SELF, окно 500 мс"); tst.tNext = millis() + 500;
-  } else {
-    echoActive = false;
-    twai_status_info_t s;
-    if (twai_get_status_info(&s) == ESP_OK)
-      testLog(String("T2: после окна ") + twaiStateName(s.state)
-              + " txErr=" + String(s.tx_error_counter)
-              + " rxErr=" + String(s.rx_error_counter));
-    twaiReinstallMode(TWAI_MODE_NORMAL);
-    if (echoSeen) {
-      testLog("T2 PASS: эхо принято байт в байт"); tst.stat = "T2 PASS";
-    } else if (last35dMs && (millis() - last35dMs) < 300) {
-      testLog("T2 FAIL: эхо не вернулось, но 35D свежий — SELF-приём не работает");
-      tst.stat = "T2 FAIL";
+  case TST_T2: {
+    if (tst.step == 0) {
+      tst.step = 1;
+      buildSpecFrame(0, 0x01, echoExpect);
+      echoSeen = false; echoActive = true;
+      if (!twaiReinstallMode(TWAI_MODE_NO_ACK)) {
+        testLog("T2 FAIL: не сменить режим (детали — в строке reinstall выше)");
+        twaiReinstallMode(TWAI_MODE_NORMAL); tst.stage = 0; tst.stat = "T2 FAIL"; break;
+      }
+      gpio_pulldown_en(CAN_RX_PIN);   // фикс из esp-idf#12508
+      twai_message_t m = {}; m.identifier = 0x4A2; m.data_length_code = 8;
+      memcpy(m.data, echoExpect, 8); m.flags = TWAI_MSG_FLAG_SELF;
+      esp_err_t eTx = twai_transmit(&m, pdMS_TO_TICKS(50));
+      if (eTx != ESP_OK) {
+        testLog(String("T2 FAIL: transmit=") + twaiErrName(eTx));
+        twaiReinstallMode(TWAI_MODE_NORMAL); tst.stage = 0; tst.stat = "T2 FAIL"; break;
+      }
+      testLog("петля: NO_ACK+SELF, окно 500 мс"); tst.tNext = millis() + 500;
     } else {
-      testLog("T2 FAIL: за окно не пришло ни эхо, ни шина — приём умер после смены режима");
-      tst.stat = "T2 FAIL";
+      echoActive = false;
+      twai_status_info_t s;
+      if (twai_get_status_info(&s) == ESP_OK)
+        testLog(String("T2: после окна ") + twaiStateName(s.state)
+                + " txErr=" + String(s.tx_error_counter)
+                + " rxErr=" + String(s.rx_error_counter));
+      twaiReinstallMode(TWAI_MODE_NORMAL);
+      if (echoSeen) {
+        testLog("T2 PASS: эхо принято байт в байт"); tst.stat = "T2 PASS";
+      } else if (last35dMs && (millis() - last35dMs) < 300) {
+        testLog("T2 FAIL: эхо не вернулось, но 35D свежий — SELF-приём не работает");
+        tst.stat = "T2 FAIL";
+      } else {
+        testLog("T2 FAIL: за окно не пришло ни эхо, ни шина — приём умер после смены режима");
+        tst.stat = "T2 FAIL";
+      }
+      tst.stage = TST_T3; tst.step = 0; tst.tNext = millis() + 150; break;
     }
-    tst.stage = TST_T3; tst.step = 0; tst.tNext = millis() + 150; break;
   }
-  
   case TST_T3: {
     buildSpecFrame(0, 0x02, f);
     bool ok = canSend(0x4A2, f, 8);
