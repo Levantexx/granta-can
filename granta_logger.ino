@@ -1,9 +1,14 @@
 /*
   =====================================================================
   КРУИЗ-КОНТРОЛЬ / ОГРАНИЧИТЕЛЬ СКОРОСТИ — ЛАДА ГРАНТА
-  Эмулятор подрулевого модуля на ESP32-S3  |  версия v3.0
+  Эмулятор подрулевого модуля на ESP32-S3  |  версия v3.1
   ---------------------------------------------------------------------
-  Что нового в v3.0 (по сравнению с v2.9):
+  Что нового в v3.1 (по сравнению с v3.0):
+  * ИСПРАВЛЕНА СБОРКА: в ядре esp32 4.0.0 (IDF 5.x) нет
+    TWAI_BAUDRATE_500KBPS (заменила на TWAI_TIMING_CONFIG_500KBITS)
+    и нет esp_partition_iterator_destroy (заменила на
+    esp_partition_iterator_release). Теперь собирается и в CI,
+    и в Arduino IDE.
    * OTA-страница /ota с ДИАГНОСТИКОЙ ОТКАЗА словами:
        - показывает, сколько OTA-разделов есть в текущей схеме памяти
          (если 0 — в Arduino IDE выбрана схема "No OTA", надо
@@ -30,7 +35,7 @@
 #include "driver/twai.h"
 
 // ====================== НАСТРОЙКИ ======================
-#define FW_VERSION      "v3.0"
+#define FW_VERSION      "v3.1"
 #define FW_BUILD        __DATE__
 
 const char* AP_SSID = "Granta-CC";     // имя точки доступа
@@ -42,7 +47,7 @@ const char* AP_PASS = "granta12345";   // пароль (не меньше 8 си
 #define PIN_BTN_UP    5   // кнопка RES+ (UP) (к земле, INPUT_PULLUP)
 #define PIN_BTN_DN    6   // кнопка RES- (DOWN)(к земле, INPUT_PULLUP)
 
-#define CAN_BAUD      TWAI_BAUDRATE_500KBPS   // скорость шины
+#define CAN_BAUD      TWAI_TIMING_CONFIG_500KBITS // скорость шины
 // =======================================================
 
 // --- ID кадров ---
@@ -98,7 +103,7 @@ int countOtaPartitions() {
               p->subtype <= ESP_PARTITION_SUBTYPE_APP_OTA_MAX) n++;
     it = esp_partition_next(it);
   }
-  if (it) esp_partition_iterator_destroy(it);
+  if (it) esp_partition_iterator_release(it);
   return n;
 }
 
@@ -250,7 +255,7 @@ uint32_t otaRebootAt = 0;
 const char MAIN_HTML[] PROGMEM = R"rawliteral(
 <!DOCTYPE html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Круиз Гранта v3.0</title><style>
+<title>Круиз Гранта v3.1</title><style>
 body{font-family:sans-serif;background:#111;color:#eee;margin:0;padding:16px;max-width:560px;margin:auto}
 h1{font-size:1.35em;margin:.2em 0} .ver{color:#8f8;font-weight:bold}
 a{color:#7cf}
@@ -269,7 +274,7 @@ button:active{background:#555}
 .log{background:#000;border:1px solid #333;border-radius:8px;padding:8px;font-family:monospace;font-size:.78em;white-space:pre-wrap;min-height:150px;color:#cfc}
 .foot{color:#666;font-size:.8em;margin-top:10px}
 </style></head><body>
-<h1>Круиз Гранта — <span class="ver" id="ver">v3.0</span></h1>
+<h1>Круиз Гранта — <span class="ver" id="ver">v3.1</span></h1>
 <div style="color:#999;font-size:.85em" id="build"></div>
 <a href="/ota">прошивка (OTA)</a>
 <div class="tiles">
