@@ -1,7 +1,7 @@
 /****************************************************************************\
  *  КРУИЗ-КОНТРОЛЬ / ОГРАНИЧИТЕЛЬ — ЛАДА ГРАНТА  (Эмуляция подрулевого, 4A2)
  *  ============================================
- *  ВЕРСИЯ: v2.8   (сборка по итогам анализа логов 7-8-9)
+ *  ВЕРСИЯ: v2.9   (v2.8 + восстановлен веб-OTA-загрузчик прошивки)
  *
  *  ЧТО НОВОГО В v2.8 ПО СРАВНЕНИЮ С v2.7:
  *   1. ПОЛНОСТЬЮ УБРАНА ПЕТЛЯ arg=861: после изменения 35D больше НИКАКИХ
@@ -25,6 +25,11 @@
  *   5. Блокировочные условия НЕ эмулируются: тормоз/сцепление ЭБУ видит
  *      физически и сам снимает режимы. Наш канал только передаёт кнопки.
  *
+ *   6. ВОССТАНОВЛЕН OTA: страница /ota — загрузка .bin через браузер.
+ *      В v2.8 маршруты OTA были случайно потеряны при переписывании.
+ *      Требуется в Arduino IDE: Partition Scheme С OTA-разделами
+ *      (Default 4MB with spiffs / Huge APP — НЕ "No OTA").
+
  *  КАРТА КАДРОВ (подтверждена логами 4-9):
  *   TX 4A2: [0]=кнопки (SET=0x00, UP=0x80, DOWN=0x40, OFF=0x00*)
  *          [1]=(fsm<<4)|(cnt&0x0F), fsm: 1=CC, 2=SL (0=OFF*)
@@ -33,16 +38,18 @@
  *          [5]=установленное значение км/ч; [6]=счётчик ЭБУ
  *   (* OFF-кадр в логах не встречался — поведение отмечено как ДОПУЩЕНИЕ.)
  *
- *  Плата: ESP32-S3. Библиотека: только Arduino core + WebServer.
+ *  Плата: ESP32-S3. Библиотека: только Arduino core + WebServer + Update.
+ *  OTA: прошивка заливается браузером на http://192.168.4.1/ota
 \****************************************************************************/
 
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WebServer.h>
+#include <Update.h>
 #include <driver/twai.h>
 
 /* ====================== ВЕРСИЯ (видна на главной) ====================== */
-#define FW_VERSION      "v2.8"
+#define FW_VERSION      "v2.9"
 #define FW_BUILD        "2026-12-28"
 
 /* ============================ НАСТРОЙКИ ================================ */
@@ -239,7 +246,7 @@ WebServer server(80);
 const char PAGE_MAIN[] PROGMEM = R"HTML(<!DOCTYPE html>
 <html lang="ru"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Круиз Гранта — v2.8</title>
+<title>Круиз Гранта — v2.9</title>
 <style>
  body{background:#101418;color:#d8e0e8;font-family:system-ui,sans-serif;margin:0;padding:16px}
  h1{font-size:22px;margin:0 0 2px} .ver{color:#ffd45c;font-weight:700;font-size:18px}
@@ -264,7 +271,7 @@ const char PAGE_MAIN[] PROGMEM = R"HTML(<!DOCTYPE html>
  #log div{padding:1px 0;border-bottom:1px solid #161c22}
 </style></head><body>
 <h1>Круиз Гранта <span class="ver" id="ver">—</span></h1>
-<div class="sub">сборка __BUILD__ &middot; кадры только по кнопкам (петля arg=861 удалена)</div>
+<div class="sub">сборка __BUILD__ &middot; кадры только по кнопкам (петля arg=861 удалена) &middot; <a href="/ota" style="color:#6cf">прошивка (OTA)</a></div>
 
 <div class="tiles">
  <div class="tile" id="t_off">OFF</div>
@@ -294,7 +301,7 @@ function cls(el,c1,c2){el.className='tile';if(c1)el.classList.add(c1);if(c2)el.c
 async function upd(){
  try{
   const r=await fetch('/status');const j=await r.json();
-  document.getElementById('ver').textContent='v2.8';
+  document.getElementById('ver').textContent='v2.9';
   document.getElementById('setv').textContent=j.speed!=null?(j.speed+' км/ч'):'—';
   document.getElementById('brk').textContent=j.brake?'НАЖАТ':'—';
   document.getElementById('b4').textContent='0x'+j.b4;
@@ -347,6 +354,49 @@ void handleBtn() {
   server.send(200, "text/plain", "ok");
 }
 
+/* ============================ OTA (загрузка прошивки) =================== */
+void handleOtaGet() {
+  server.send(200, "text/html; charset=utf-8",
+    "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+    "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+    "<title>OTA v2.9</title></head><body style='background:#111;color:#ddd;"
+    "font-family:system-ui,sans-serif;margin:16px'>"
+    "<h2>Загрузка прошивки (OTA)</h2>"
+    "<p style='color:#8a8'>После прошивки плата перезагрузится — "
+    "проверьте версию на главной странице.</p>"
+    "<form method='POST' action='/ota' enctype='multipart/form-data'>"
+    "<input type='file' name='firmware' accept='.bin'><br><br>"
+    "<button type='submit' style='padding:12px 24px;background:#2a4a6a;color:#fff;"
+    "border:0;border-radius:8px;font-size:16px'>ПРОШИТЬ</button></form>"
+    "<p><a href='/' style='color:#6cf'>назад</a></p></body></html>");
+}
+
+void handleOtaUpload() {
+  HTTPUpload &up = server.upload();
+  if (up.status == UPLOAD_FILE_START) {
+    Serial.println("[OTA] Начало приёма прошивки...");
+    if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
+      Serial.printf("[OTA] ОШИБКА begin: %u\n", Update.getError());
+    }
+  } else if (up.status == UPLOAD_FILE_WRITE) {
+    if (Update.write(up.buf, up.currentSize) != up.currentSize) {
+      Serial.printf("[OTA] ОШИБКА записи: %u\n", Update.getError());
+    }
+  } else if (up.status == UPLOAD_FILE_END) {
+    if (Update.end(true)) {
+      Serial.printf("[OTA] Готово: %u байт, перезагрузка...\n", up.totalSize);
+      delay(300);
+      ESP.restart();
+    } else {
+      Serial.printf("[OTA] ОШИБКА end: %u\n", Update.getError());
+    }
+  }
+}
+
+void handleOtaPost() {
+  server.send(200, "text/plain", "ok");
+}
+
 /* ============================ SETUP / LOOP ============================== */
 void setup() {
   Serial.begin(115200);
@@ -381,6 +431,8 @@ void setup() {
   server.on("/", handleMain);
   server.on("/status", HTTP_GET, handleStatus);
   server.on("/btn", HTTP_GET, handleBtn);
+  server.on("/ota", HTTP_GET, handleOtaGet);
+  server.on("/ota", HTTP_POST, handleOtaPost, handleOtaUpload);
   server.begin();
   Serial.println(String("[WEB] Сервер запущен: http://") + WiFi.softAPIP().toString());
   evtAdd(String("Загрузка ") + FW_VERSION);
