@@ -1,23 +1,34 @@
 /*
   =====================================================================
   КРУИЗ-КОНТРОЛЬ / ОГРАНИЧИТЕЛЬ СКОРОСТИ — ЛАДА ГРАНТА
-  Эмулятор подрулевого модуля на ESP32-S3  |  версия v3.4
+  Эмулятор подрулевого модуля на ESP32-S3  |  версия v3.5
   ---------------------------------------------------------------------
-  Что нового в v3.4 (всё собрано НА БАЗЕ кода v3.3 пользователя):
-  * ЖУРНАЛ: полный лог событий в кольцевом буфере на 200 строк
-    (в ленте на главной, как и раньше, видны последние 10).
-  * Кнопки журнала на главной странице:
-      - ЖУРНАЛ  — скачать файл granta_journal.txt со всем логом;
-      - ОЧИСТИТЬ — стереть журнал;
-      - СТОП/ПУСК — пауза и возобновление записи журнала.
-  * В /status добавлены поля: logOn (идёт ли запись) и logN (строк в журнале).
-  * Версия v3.4 на главной — сразу видно, что OTA-заливка доехала.
-  * Всё из v3.3 сохранено без изменений по логике:
-    CAN_BAUD со скобками, очередь TX с повтором попытки, формула
-    третьего байта TBL={0x84,0xC8,0x1C,0x50} (+/-0x40 по чётности),
-    кнопки без пользовательских типов в сигнатурах, OTA-страница /ota
-    с диагностикой отказа словами, экранирование \n в JSON,
-    первый операнд конкатенации всегда String(...).
+  Что нового в v3.5:
+  * Блок битов ВЕРНУТ НАВЕРХ: три ряда по 8 плиток для байтов 4/5/6
+    кадра 35D — сразу под кнопками SET/RES+/RES-, перед глазами.
+    Бит = 1 -> плитка загорается зелёным. Рядом — hex-значение байта.
+    Пока 35D не приходит — надпись «нет данных CAN» (ноль не путается
+    с отсутствием связи).
+  * Ссылка «прошивка (OTA)» — в самом низу страницы, не мешается.
+  * Текстовый журнал расширен до 500 строк (в ленте на главной —
+    последние 10, как и раньше).
+  * Кнопки журнала: ЖУРНАЛ (скачать файл), ОЧИСТИТЬ, СТОП/ПУСК, СЫРОЙ.
+  * СЫРОЙ: захват ВСЕХ кадров шины (любой ID, все байты) в бинарный
+    буфер до 4000 кадров — при потоке 35D 10 кадров/с это минуты
+    записи. Включение сбрасывает буфер. Скачивается одним файлом
+    вместе с журналом (кнопка ЖУРНАЛ).
+  * 35D шлёт кадр каждые ~100 мс: в текстовый журнал [КП] пишется
+    только при ИЗМЕНЕНИИ байтов 4/5/6, иначе журнал забивался бы
+    за секунду. В сыром режиме дубли [КП] отключены.
+  * Строки «СТОП/ПУСК», «СЫРОЙ ВКЛ/ВЫКЛ», «очищен» пишутся в журнал
+    принудительно — видны даже на паузе записи.
+  * Всё из v3.4 сохранено: очередь TX (кадр не теряется), формула
+    третьего байта TBL={0x84,0xC8,0x1C,0x50}, связки 35D, страница
+    /ota с диагностикой отказа словами, счётчик журнала в шапке.
+  * Всё из v3.3 сохранено: CAN_BAUD — макрос-функция, вызов СО
+    СКОБКАМИ; без итераторов по коду; сигнатуры без пользовательских
+    типов; первый операнд конкатенации всегда String(...); сообщение
+    отказа OTA без кавычек внутри JSON.
   ---------------------------------------------------------------------
   НАСТРОЙКИ: см. раздел НАСТРОЙКИ ниже (пины CAN и кнопок, имя сети).
   ВАЖНО для OTA: в Arduino IDE -> Инструменты -> Partition Scheme
@@ -32,7 +43,7 @@
 #include "driver/twai.h"
 
 // ====================== НАСТРОЙКИ ======================
-#define FW_VERSION      "v3.4"
+#define FW_VERSION      "v3.5"
 #define FW_BUILD        __DATE__
 
 const char* AP_SSID = "CanGR";     // имя точки доступа
@@ -71,38 +82,56 @@ uint32_t txMark    = 0;      // millis() в момент помещения в �
 int      txFsm     = 0;      // fsm на момент отправки (для связки)
 uint8_t  txAct     = 0;
 
-// лента событий (кольцевой буфер, последние 10 — на главной странице)
+// ---- лента событий на главной (первые 10 строк, всегда живая) ----
 #define EVT_N 10
 char    evt[EVT_N][96];
 int     evtHead = 0, evtCnt = 0;
 
-// ПОЛНЫЙ ЖУРНАЛ (кольцевой буфер на 200 строк, качается файлом)
-#define LOG_N 200
-char    logBuf[LOG_N][128];
-int     logHead = 0, logCnt = 0;
-bool    logEnabled = true;        // СТОП/ПУСК записи
+// ---- текстовый журнал (500 строк, файл для скачивания) ----
+#define JRN_N 500
+char     jrn[JRN_N][96];
+int      jrnHead = 0;
+uint16_t jrnCnt  = 0;
+bool     recOn   = true;      // запись журнала включена
 
-void pushEvt(const char* fmt, ...) {
-  char line[96];
-  va_list ap; va_start(ap, fmt);
-  vsnprintf(line, sizeof(line), fmt, ap);
-  va_end(ap);
+// ---- сырой захват кадров (бинарный, до 4000 кадров) ----
+#define RAW_N 4000
+struct RawF { uint32_t t; uint32_t id; uint8_t dlc; uint8_t d[8]; };
+RawF     rawBuf[RAW_N];
+uint16_t rawCnt = 0;
+bool     rawOn  = false;
+
+// ядро логирования: лента всегда, журнал — если запись включена
+void evtLine(const char* line, bool force) {
   snprintf(evt[evtHead], sizeof(evt[0]), "%6.1fс %s", millis() / 1000.0, line);
   evtHead = (evtHead + 1) % EVT_N;
   if (evtCnt < EVT_N) evtCnt++;
-  if (logEnabled) {
-    snprintf(logBuf[logHead], sizeof(logBuf[0]), "%6.1fс %s", millis() / 1000.0, line);
-    logHead = (logHead + 1) % LOG_N;
-    if (logCnt < LOG_N) logCnt++;
+  if (recOn || force) {
+    snprintf(jrn[jrnHead], sizeof(jrn[0]), "%6.1fс %s", millis() / 1000.0, line);
+    jrnHead = (jrnHead + 1) % JRN_N;
+    if (jrnCnt < JRN_N) jrnCnt++;
   }
   Serial.println(line);
 }
 
-// запись строки в журнал НАПРЯМУЮ, даже когда запись остановлена
-void pushLogDirect(const char* text) {
-  snprintf(logBuf[logHead], sizeof(logBuf[0]), "%6.1fс %s", millis() / 1000.0, text);
-  logHead = (logHead + 1) % LOG_N;
-  if (logCnt < LOG_N) logCnt++;
+void vlog(bool force, const char* fmt, va_list ap) {
+  char line[96];
+  vsnprintf(line, sizeof(line), fmt, ap);
+  evtLine(line, force);
+}
+
+// обычное событие: журнал пишется только когда запись включена
+void pushEvt(const char* fmt, ...) {
+  va_list ap; va_start(ap, fmt);
+  vlog(false, fmt, ap);
+  va_end(ap);
+}
+
+// принудительное событие: пишется в журнал даже на паузе записи
+void pushEvtF(const char* fmt, ...) {
+  va_list ap; va_start(ap, fmt);
+  vlog(true, fmt, ap);
+  va_end(ap);
 }
 
 WebServer server(80);
@@ -204,6 +233,7 @@ void on35D(const uint8_t* d) {
   ebu4 = b4; ebu5 = b5; ebu6 = b6; ebuSeen = true;
   if (!changed) return;
   char bits[32]; bitsStr(b4, bits, sizeof(bits));
+  if (rawOn) return;                    // в сыром режиме дубли [КП] не пишем
   if (txPending || (millis() - txMark) < 10000) {
     pushEvt("[СВЯЗКА] fsm=%d через %lums: 35D b4=0x%02X биты %s | b5=0x%02X b6=0x%02X",
             txFsm, (unsigned long)(millis() - txMark), bits, b5, b6);
@@ -232,21 +262,6 @@ void onSet()  { fsm = (fsm + 1) % 3; pushEvt("[КНОПКА] SET");
 void onUp()   { pushEvt("[КНОПКА] UP (RES+)");  queueFrame(ACT_UP); }
 void onDown() { pushEvt("[КНОПКА] DOWN (RES-)"); queueFrame(ACT_DN); }
 
-// ==================== ЖУРНАЛ: текст для скачивания ====================
-String journalText() {
-  String s;
-  s.reserve(LOG_N * 130);
-  s += "Журнал Круиз Гранта ";
-  s += FW_VERSION;
-  s += "\n";
-  for (int i = 0; i < logCnt; i++) {
-    int idx = (logHead - logCnt + i + LOG_N) % LOG_N;
-    s += logBuf[idx]; s += "\n";
-  }
-  if (logCnt == 0) s += "(журнал пуст)\n";
-  return s;
-}
-
 // ==================== СТАРТ ====================
 void setup() {
   Serial.begin(115200);
@@ -273,7 +288,7 @@ void setup() {
   Serial.printf("WiFi AP: %s  IP: %s\n", AP_SSID, WiFi.softAPIP().toString().c_str());
   Serial.printf("OTA-разделов в схеме памяти: %d\n", countOtaPartitions());
 
-  pushEvt("Старт %s", FW_VERSION);
+  pushEvtF("Старт %s", FW_VERSION);
 
   setupWeb();
 }
@@ -286,7 +301,7 @@ uint32_t otaRebootAt = 0;
 const char MAIN_HTML[] PROGMEM = R"rawliteral(
 <!DOCTYPE html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Круиз Гранта v3.4</title><style>
+<title>Круиз Гранта v3.5</title><style>
 body{font-family:sans-serif;background:#111;color:#eee;margin:0;padding:16px;max-width:560px;margin:auto}
 h1{font-size:1.35em;margin:.2em 0} .ver{color:#8f8;font-weight:bold}
 a{color:#7cf}
@@ -302,12 +317,20 @@ a{color:#7cf}
 .btns{display:flex;gap:8px;margin:10px 0}
 button{flex:1;padding:14px;font-size:1em;border-radius:8px;border:1px solid #555;background:#333;color:#eee}
 button:active{background:#555}
+.bits{border:1px solid #333;border-radius:8px;padding:8px;margin:10px 0;background:#151515}
+.brow{display:flex;align-items:center;gap:6px;margin:4px 0}
+.bl{width:70px;font-size:.85em;color:#9ab;flex-shrink:0}
+.bt{display:flex;gap:3px;flex:1}
+.bit{flex:1;text-align:center;padding:7px 0;border:1px solid #333;border-radius:6px;background:#1a1a1a;color:#555;font-size:.78em;font-family:monospace}
+.bit.on{background:#1a7a1a;border-color:#2e2;color:#fff}
+.leg{color:#666;font-size:.68em;margin-top:6px}
+.nod{color:#888;font-size:.85em;padding:2px 0}
 .log{background:#000;border:1px solid #333;border-radius:8px;padding:8px;font-family:monospace;font-size:.78em;white-space:pre-wrap;min-height:150px;color:#cfc}
 .foot{color:#666;font-size:.8em;margin-top:10px}
+.otalink{color:#567;font-size:.8em;display:inline-block;margin-top:6px}
 </style></head><body>
-<h1>Круиз Гранта — <span class="ver" id="ver">v3.4</span></h1>
+<h1>Круиз Гранта — <span class="ver" id="ver">v3.5</span></h1>
 <div style="color:#999;font-size:.85em" id="build"></div>
-<a href="/ota">прошивка (OTA)</a>
 <div class="tiles">
   <div class="tile" id="t0">OFF</div>
   <div class="tile" id="t1">CC</div>
@@ -320,22 +343,29 @@ button:active{background:#555}
   <button onclick="send('up')">RES+</button>
   <button onclick="send('dn')">RES&minus;</button>
 </div>
+<div class="bits">
+  <div class="nod" id="nod">нет данных CAN</div>
+  <div class="brow"><span class="bl">б4 <span id="h0">—</span></span><div class="bt" id="r0"></div></div>
+  <div class="brow"><span class="bl">б5 <span id="h1">—</span></span><div class="bt" id="r1"></div></div>
+  <div class="brow"><span class="bl">б6 <span id="h2">—</span></span><div class="bt" id="r2"></div></div>
+  <div class="leg">б4: b0 — активен (гипотеза) &middot; b1 — мигание &middot; b6 — включён (гипотеза)</div>
+</div>
 <div class="btns">
-  <button onclick="location='/log'">ЖУРНАЛ</button>
-  <button onclick="fetch('/logclear').then(()=>refresh())">ОЧИСТИТЬ</button>
-  <button id="logbtn" onclick="fetch('/logtoggle').then(()=>refresh())">СТОП</button>
+  <button onclick="location.href='/jrn'">ЖУРНАЛ</button>
+  <button onclick="send('clear')">ОЧИСТИТЬ</button>
+  <button id="stop" onclick="send('stop')">СТОП</button>
+  <button id="rawb" onclick="send('raw')">СЫРОЙ</button>
 </div>
 <div class="log" id="log"></div>
 <div class="foot">CAN: TX 4A2 / RX 35D &middot; обновление раз в секунду</div>
+<a href="/ota" class="otalink">прошивка (OTA)</a>
 <script>
 let lastLog='';
 function send(k){fetch('/btn?k='+k).then(()=>refresh());}
 function refresh(){
  fetch('/status').then(r=>r.json()).then(s=>{
   document.getElementById('ver').textContent=s.ver;
-  document.getElementById('build').textContent='сборка: '+s.build+' | OTA-разделов: '+s.otaN+' | журнал: '+s.logN+' стр.'+(s.logOn?'':' — ЗАПИСЬ ОСТАНОВЛЕНА');
-  let lb=document.getElementById('logbtn');
-  lb.textContent = s.logOn ? 'СТОП' : 'ПУСК';
+  document.getElementById('build').textContent='сборка: '+s.build+' | OTA-разделов: '+s.otaN+' | журнал: '+s.jrn+' стр. | RAW: '+s.rawn;
   for(let i=0;i<3;i++){
     let t=document.getElementById('t'+i);
     t.className='tile';
@@ -345,6 +375,23 @@ function refresh(){
   }
   document.getElementById('spd').textContent = s.spd>0 ? s.spd : '—';
   document.getElementById('brk').className = 'brk'+((s.ebu&16)?' on':'');
+  document.getElementById('stop').textContent = s.rec ? 'СТОП' : 'ПУСК';
+  document.getElementById('rawb').textContent = s.raw ? 'СЫРОЙ ✓' : 'СЫРОЙ';
+  let seen = s.b4>=0;
+  document.getElementById('nod').style.display = seen ? 'none' : 'block';
+  if(seen){
+    let vv=[s.b4,s.b5,s.b6];
+    for(let r=0;r<3;r++){
+      let v=vv[r];
+      document.getElementById('h'+r).textContent='0x'+v.toString(16).toUpperCase().padStart(2,'0');
+      let h='';
+      for(let b=7;b>=0;b--){
+        let on=(v>>b)&1;
+        h+='<div class="bit'+(on?' on':'')+'">b'+b+'</div>';
+      }
+      document.getElementById('r'+r).innerHTML=h;
+    }
+  }
   if(s.log!==lastLog){document.getElementById('log').textContent=s.log;lastLog=s.log;}
  });
 }
@@ -386,7 +433,7 @@ async function up(){
  if(!f){ m.className='msg err'; m.textContent='Выберите файл прошивки (.bin)'; return; }
  if(!f.name.toLowerCase().endsWith('.bin')){
    m.className='msg err';
-   m.textContent='Файл не .bin: выбран "'+f.name+'". Нужен скомпилированный бинарник:\nв IDE: Скетч -> Экспорт скомпилированного бинарника,\nфайл вида cruiz_granta_v3_4.ino.bin'; return;
+   m.textContent='Файл не .bin: выбран "'+f.name+'". Нужен скомпилированный бинарник:\nв IDE: Скетч -> Экспорт скомпилированного бинарника,\nфайл вида cruiz_granta_v3_5.ino.bin'; return;
  }
  m.className='msg'; m.textContent='Загрузка…';
  document.getElementById('bar').style.display='block';
@@ -405,6 +452,7 @@ async function up(){
 void sendMain() { server.send_P(200, "text/html", MAIN_HTML); }
 void sendOta()  { server.send_P(200, "text/html", OTA_HTML); }
 
+// последние 10 строк журнала — для ленты на главной
 String logText() {
   String s;
   for (int i = 0; i < evtCnt; i++) {
@@ -417,39 +465,22 @@ String logText() {
 void setupWeb() {
   server.on("/", sendMain);
   server.on("/ota", sendOta);
-
-  // ---- ЖУРНАЛ: скачать / очистить / стоп-пуск ----
-  server.on("/log", HTTP_GET, []() {
-    server.sendHeader("Content-Disposition", "attachment; filename=granta_journal.txt");
-    server.send(200, "text/plain", journalText());
-  });
-  server.on("/logclear", HTTP_GET, []() {
-    logCnt = 0; logHead = 0;
-    pushEvt("[ЖУРНАЛ] очищен");
-    server.send(200, "application/json", "{\"ok\":1}");
-  });
-  server.on("/logtoggle", HTTP_GET, []() {
-    if (logEnabled) {
-      logEnabled = false;
-      pushLogDirect("[ЖУРНАЛ] запись ОСТАНОВЛЕНА");
-    } else {
-      logEnabled = true;
-      pushEvt("[ЖУРНАЛ] запись ВОЗОБНОВЛЕНА");
-    }
-    server.send(200, "application/json", "{\"ok\":1}");
-  });
-
   server.on("/status", HTTP_GET, []() {
-    // ВАЖНО: первый операнд конкатенации обязан быть String —
+    // ВАЖНО: каждый литерал в цепочке конкатенации обёрнут в String(...) —
     // "литерал" + String в Arduino не компилируется
     String j = String("{\"ver\":\"") + FW_VERSION + "\",\"build\":\"" + FW_BUILD +
                "\",\"fsm\":" + String(fsm) +
                ",\"ebu\":" + String(ebuSeen ? (int)ebu4 : 0) +
                ",\"spd\":" + String(ebu5) +
+               ",\"b4\":" + String(ebuSeen ? (int)ebu4 : -1) +
+               ",\"b5\":" + String(ebuSeen ? (int)ebu5 : -1) +
+               ",\"b6\":" + String(ebuSeen ? (int)ebu6 : -1) +
+               ",\"rec\":" + String(recOn ? 1 : 0) +
+               ",\"raw\":" + String(rawOn ? 1 : 0) +
+               ",\"jrn\":" + String(jrnCnt) +
+               ",\"rawn\":" + String(rawCnt) +
                ",\"otaN\":" + String(countOtaPartitions()) +
-               ",\"logOn\":" + String(logEnabled ? 1 : 0) +
-               ",\"logN\":" + String(logCnt) +
-               ",\"log\":\"" + logText() + "\"}";
+               String(",\"log\":\"") + logText() + "\"}";
     j.replace("\n", "\\n");     // экранируем переводы строк для JSON
     server.send(200, "application/json", j);
   });
@@ -462,7 +493,53 @@ void setupWeb() {
     if (k == "set") onSet();
     else if (k == "up") onUp();
     else if (k == "dn") onDown();
+    else if (k == "clear") {
+      jrnCnt = 0; jrnHead = 0; rawCnt = 0;
+      pushEvtF("[ЖУРНАЛ] очищен");
+    }
+    else if (k == "stop") {
+      recOn = !recOn;
+      if (recOn) pushEvtF("[ЖУРНАЛ] запись ПУСК");
+      else       pushEvtF("[ЖУРНАЛ] запись СТОП");
+    }
+    else if (k == "raw") {
+      rawOn = !rawOn;
+      if (rawOn) { rawCnt = 0; pushEvtF("[ЖУРНАЛ] СЫРОЙ ВКЛ — буфер сброшен"); }
+      else       pushEvtF("[ЖУРНАЛ] СЫРОЙ ВЫКЛ");
+    }
     server.send(200, "application/json", "{\"ok\":1}");
+  });
+
+  // ---- скачивание журнала + сырых кадров одним файлом ----
+  server.on("/jrn", HTTP_GET, []() {
+    server.sendHeader("Content-Disposition", "attachment; filename=\"granta_journal.txt\"");
+    server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+    server.send(200, "text/plain", "");
+    server.sendContent("=== ЖУРНАЛ Круиз Гранта v3.5 ===\r\n");
+    for (uint16_t i = 0; i < jrnCnt; i++) {
+      int idx = (jrnHead - jrnCnt + i + JRN_N) % JRN_N;
+      server.sendContent(jrn[idx]);
+      server.sendContent("\r\n");
+    }
+    char hdr[64];
+    snprintf(hdr, sizeof(hdr), "\r\n=== RAW-КАДРЫ: %u ===\r\n", (unsigned)rawCnt);
+    server.sendContent(hdr);
+    // отдаём пачками по 16 строк — меньше служебных пакетов WiFi
+    String chunk = "";
+    for (uint16_t i = 0; i < rawCnt; i++) {
+      char b[96];
+      int p = snprintf(b, sizeof(b), "%7lu.%03lu 0x%03X [%d]:",
+                       (unsigned long)(rawBuf[i].t / 1000),
+                       (unsigned long)(rawBuf[i].t % 1000),
+                       (unsigned)rawBuf[i].id, (int)rawBuf[i].dlc);
+      for (int q = 0; q < rawBuf[i].dlc && q < 8; q++)
+        p += snprintf(b + p, sizeof(b) - p, " %02X", rawBuf[i].d[q]);
+      snprintf(b + p, sizeof(b) - p, "\r\n");
+      chunk += b;
+      if (chunk.length() > 1600) { server.sendContent(chunk); chunk = ""; }
+    }
+    if (chunk.length()) server.sendContent(chunk);
+    server.sendContent("\r\n=== КОНЕЦ ===\r\n");
   });
 
   // ---- загрузка прошивки ----
@@ -482,7 +559,7 @@ void setupWeb() {
         String fn = up.filename;
         if (!fn.endsWith(".bin")) {
           // кавычек внутри сообщения нет — чтобы JSON оставался валидным
-          snprintf(otaMsg, sizeof(otaMsg), "ОТКАЗ: файл не .bin — выбран файл «%s». Нужен cruiz_granta_v3_4.ino.bin из Скетч -> Экспорт скомпилированного бинарника.", fn.c_str());
+          snprintf(otaMsg, sizeof(otaMsg), "ОТКАЗ: файл не .bin — выбран файл «%s». Нужен cruiz_granta_v3_5.ino.bin из Скетч -> Экспорт скомпилированного бинарника.", fn.c_str());
           return;                       // Update не начинаем — тело WebServer потребит сам
         }
         if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
@@ -533,6 +610,14 @@ void loop() {
   // приём CAN
   twai_message_t rx;
   while (twai_receive(&rx, pdMS_TO_TICKS(0)) == ESP_OK) {
+    // сырой захват: ВСЕ кадры шины, любой ID
+    if (rawOn && rawCnt < RAW_N) {
+      RawF& r = rawBuf[rawCnt++];
+      r.t = millis();
+      r.id = rx.identifier;
+      r.dlc = rx.data_length_code;
+      memcpy(r.d, rx.data, 8);
+    }
     if (rx.identifier == ID_RX) on35D(rx.data);
   }
 }
