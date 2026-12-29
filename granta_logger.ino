@@ -1,29 +1,23 @@
 /*
   =====================================================================
   КРУИЗ-КОНТРОЛЬ / ОГРАНИЧИТЕЛЬ СКОРОСТИ — ЛАДА ГРАНТА
-  Эмулятор подрулевого модуля на ESP32-S3  |  версия v3.3
+  Эмулятор подрулевого модуля на ESP32-S3  |  версия v3.4
   ---------------------------------------------------------------------
-  Что нового в v3.3:
-  * Устранена последняя ошибка сборки: склейка строковых литералов
-    с переменными (" AP: " AP_SSID " IP: ") не компилируется —
-    такой код есть ТОЛЬКО в копии репозитория, не в этом файле.
-    Здесь вся печать AP идёт через Serial.printf с %s.
-  * Проверено: в файле нет ни одной склейки "литерал" ИДЕНТИФИКАТОР.
-  * Всё из v3.2 сохранено: CAN_BAUD со скобками, без итераторов,
-    #ifdef на коды ошибок Update, сигнатуры без пользовательских типов.
-  * CAN_BAUD теперь раскрывается в вызов макроса тайминга СО СКОБКАМИ —
-    это макрос-функция, без скобок не компилируется (док. ESP-IDF).
-  * Исправлена сборка /status: конкатенация "литерал" + String
-    не компилируется в Arduino — первый операнд обёрнут в String(...).
-  * Сообщение отказа OTA больше не содержит кавычек внутри JSON
-    (иначе ответ был невалидным и браузер показывал "связь оборвалась").
-  * Итератор разделов освобождается через esp_partition_iterator_release —
-    имя подтверждено по документации ESP-IDF.
-  * Всё из v3.1 сохранено: петля arg=861 удалена, кнопочный кадр
-    приоритетен и повторяет попытку отправки, формула третьего байта
-    TBL={0x84,0xC8,0x1C,0x50} (+/-0x40 по чётности счётчика,
-    SET->CC при cnt=0 даёт 0x45), панель как окно DLL,
-    OTA-страница /ota с диагностикой отказа словами.
+  Что нового в v3.4 (всё собрано НА БАЗЕ кода v3.3 пользователя):
+  * ЖУРНАЛ: полный лог событий в кольцевом буфере на 200 строк
+    (в ленте на главной, как и раньше, видны последние 10).
+  * Кнопки журнала на главной странице:
+      - ЖУРНАЛ  — скачать файл granta_journal.txt со всем логом;
+      - ОЧИСТИТЬ — стереть журнал;
+      - СТОП/ПУСК — пауза и возобновление записи журнала.
+  * В /status добавлены поля: logOn (идёт ли запись) и logN (строк в журнале).
+  * Версия v3.4 на главной — сразу видно, что OTA-заливка доехала.
+  * Всё из v3.3 сохранено без изменений по логике:
+    CAN_BAUD со скобками, очередь TX с повтором попытки, формула
+    третьего байта TBL={0x84,0xC8,0x1C,0x50} (+/-0x40 по чётности),
+    кнопки без пользовательских типов в сигнатурах, OTA-страница /ota
+    с диагностикой отказа словами, экранирование \n в JSON,
+    первый операнд конкатенации всегда String(...).
   ---------------------------------------------------------------------
   НАСТРОЙКИ: см. раздел НАСТРОЙКИ ниже (пины CAN и кнопок, имя сети).
   ВАЖНО для OTA: в Arduino IDE -> Инструменты -> Partition Scheme
@@ -38,14 +32,14 @@
 #include "driver/twai.h"
 
 // ====================== НАСТРОЙКИ ======================
-#define FW_VERSION      "v3.3"
+#define FW_VERSION      "v3.4"
 #define FW_BUILD        __DATE__
 
-const char* AP_SSID = "Granta-CC";     // имя точки доступа
-const char* AP_PASS = "granta12345";   // пароль (не меньше 8 символов)
+const char* AP_SSID = "CanGR";     // имя точки доступа
+const char* AP_PASS = "granta2026";   // пароль (не меньше 8 символов)
 
-#define CAN_TX_PIN   12   // пин CAN TX  — сверить с монтажом
-#define CAN_RX_PIN   13   // пин CAN RX  — сверить с монтажом
+#define CAN_TX_PIN   16   // пин CAN TX  — сверить с монтажом
+#define CAN_RX_PIN   17   // пин CAN RX  — сверить с монтажом
 #define PIN_BTN_SET   4   // кнопка SET/CAN   (к земле, INPUT_PULLUP)
 #define PIN_BTN_UP    5   // кнопка RES+ (UP) (к земле, INPUT_PULLUP)
 #define PIN_BTN_DN    6   // кнопка RES- (DOWN)(к земле, INPUT_PULLUP)
@@ -77,10 +71,16 @@ uint32_t txMark    = 0;      // millis() в момент помещения в �
 int      txFsm     = 0;      // fsm на момент отправки (для связки)
 uint8_t  txAct     = 0;
 
-// лента событий (кольцевой буфер)
+// лента событий (кольцевой буфер, последние 10 — на главной странице)
 #define EVT_N 10
 char    evt[EVT_N][96];
 int     evtHead = 0, evtCnt = 0;
+
+// ПОЛНЫЙ ЖУРНАЛ (кольцевой буфер на 200 строк, качается файлом)
+#define LOG_N 200
+char    logBuf[LOG_N][128];
+int     logHead = 0, logCnt = 0;
+bool    logEnabled = true;        // СТОП/ПУСК записи
 
 void pushEvt(const char* fmt, ...) {
   char line[96];
@@ -90,7 +90,19 @@ void pushEvt(const char* fmt, ...) {
   snprintf(evt[evtHead], sizeof(evt[0]), "%6.1fс %s", millis() / 1000.0, line);
   evtHead = (evtHead + 1) % EVT_N;
   if (evtCnt < EVT_N) evtCnt++;
+  if (logEnabled) {
+    snprintf(logBuf[logHead], sizeof(logBuf[0]), "%6.1fс %s", millis() / 1000.0, line);
+    logHead = (logHead + 1) % LOG_N;
+    if (logCnt < LOG_N) logCnt++;
+  }
   Serial.println(line);
+}
+
+// запись строки в журнал НАПРЯМУЮ, даже когда запись остановлена
+void pushLogDirect(const char* text) {
+  snprintf(logBuf[logHead], sizeof(logBuf[0]), "%6.1fс %s", millis() / 1000.0, text);
+  logHead = (logHead + 1) % LOG_N;
+  if (logCnt < LOG_N) logCnt++;
 }
 
 WebServer server(80);
@@ -220,6 +232,21 @@ void onSet()  { fsm = (fsm + 1) % 3; pushEvt("[КНОПКА] SET");
 void onUp()   { pushEvt("[КНОПКА] UP (RES+)");  queueFrame(ACT_UP); }
 void onDown() { pushEvt("[КНОПКА] DOWN (RES-)"); queueFrame(ACT_DN); }
 
+// ==================== ЖУРНАЛ: текст для скачивания ====================
+String journalText() {
+  String s;
+  s.reserve(LOG_N * 130);
+  s += "Журнал Круиз Гранта ";
+  s += FW_VERSION;
+  s += "\n";
+  for (int i = 0; i < logCnt; i++) {
+    int idx = (logHead - logCnt + i + LOG_N) % LOG_N;
+    s += logBuf[idx]; s += "\n";
+  }
+  if (logCnt == 0) s += "(журнал пуст)\n";
+  return s;
+}
+
 // ==================== СТАРТ ====================
 void setup() {
   Serial.begin(115200);
@@ -259,7 +286,7 @@ uint32_t otaRebootAt = 0;
 const char MAIN_HTML[] PROGMEM = R"rawliteral(
 <!DOCTYPE html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Круиз Гранта v3.3</title><style>
+<title>Круиз Гранта v3.4</title><style>
 body{font-family:sans-serif;background:#111;color:#eee;margin:0;padding:16px;max-width:560px;margin:auto}
 h1{font-size:1.35em;margin:.2em 0} .ver{color:#8f8;font-weight:bold}
 a{color:#7cf}
@@ -278,7 +305,7 @@ button:active{background:#555}
 .log{background:#000;border:1px solid #333;border-radius:8px;padding:8px;font-family:monospace;font-size:.78em;white-space:pre-wrap;min-height:150px;color:#cfc}
 .foot{color:#666;font-size:.8em;margin-top:10px}
 </style></head><body>
-<h1>Круиз Гранта — <span class="ver" id="ver">v3.3</span></h1>
+<h1>Круиз Гранта — <span class="ver" id="ver">v3.4</span></h1>
 <div style="color:#999;font-size:.85em" id="build"></div>
 <a href="/ota">прошивка (OTA)</a>
 <div class="tiles">
@@ -293,6 +320,11 @@ button:active{background:#555}
   <button onclick="send('up')">RES+</button>
   <button onclick="send('dn')">RES&minus;</button>
 </div>
+<div class="btns">
+  <button onclick="location='/log'">ЖУРНАЛ</button>
+  <button onclick="fetch('/logclear').then(()=>refresh())">ОЧИСТИТЬ</button>
+  <button id="logbtn" onclick="fetch('/logtoggle').then(()=>refresh())">СТОП</button>
+</div>
 <div class="log" id="log"></div>
 <div class="foot">CAN: TX 4A2 / RX 35D &middot; обновление раз в секунду</div>
 <script>
@@ -301,7 +333,9 @@ function send(k){fetch('/btn?k='+k).then(()=>refresh());}
 function refresh(){
  fetch('/status').then(r=>r.json()).then(s=>{
   document.getElementById('ver').textContent=s.ver;
-  document.getElementById('build').textContent='сборка: '+s.build+' | OTA-разделов: '+s.otaN;
+  document.getElementById('build').textContent='сборка: '+s.build+' | OTA-разделов: '+s.otaN+' | журнал: '+s.logN+' стр.'+(s.logOn?'':' — ЗАПИСЬ ОСТАНОВЛЕНА');
+  let lb=document.getElementById('logbtn');
+  lb.textContent = s.logOn ? 'СТОП' : 'ПУСК';
   for(let i=0;i<3;i++){
     let t=document.getElementById('t'+i);
     t.className='tile';
@@ -352,7 +386,7 @@ async function up(){
  if(!f){ m.className='msg err'; m.textContent='Выберите файл прошивки (.bin)'; return; }
  if(!f.name.toLowerCase().endsWith('.bin')){
    m.className='msg err';
-   m.textContent='Файл не .bin: выбран "'+f.name+'". Нужен скомпилированный бинарник:\nв IDE: Скетч -> Экспорт скомпилированного бинарника,\nфайл вида cruiz_granta_v3_2.ino.bin'; return;
+   m.textContent='Файл не .bin: выбран "'+f.name+'". Нужен скомпилированный бинарник:\nв IDE: Скетч -> Экспорт скомпилированного бинарника,\nфайл вида cruiz_granta_v3_4.ino.bin'; return;
  }
  m.className='msg'; m.textContent='Загрузка…';
  document.getElementById('bar').style.display='block';
@@ -383,6 +417,28 @@ String logText() {
 void setupWeb() {
   server.on("/", sendMain);
   server.on("/ota", sendOta);
+
+  // ---- ЖУРНАЛ: скачать / очистить / стоп-пуск ----
+  server.on("/log", HTTP_GET, []() {
+    server.sendHeader("Content-Disposition", "attachment; filename=granta_journal.txt");
+    server.send(200, "text/plain", journalText());
+  });
+  server.on("/logclear", HTTP_GET, []() {
+    logCnt = 0; logHead = 0;
+    pushEvt("[ЖУРНАЛ] очищен");
+    server.send(200, "application/json", "{\"ok\":1}");
+  });
+  server.on("/logtoggle", HTTP_GET, []() {
+    if (logEnabled) {
+      logEnabled = false;
+      pushLogDirect("[ЖУРНАЛ] запись ОСТАНОВЛЕНА");
+    } else {
+      logEnabled = true;
+      pushEvt("[ЖУРНАЛ] запись ВОЗОБНОВЛЕНА");
+    }
+    server.send(200, "application/json", "{\"ok\":1}");
+  });
+
   server.on("/status", HTTP_GET, []() {
     // ВАЖНО: первый операнд конкатенации обязан быть String —
     // "литерал" + String в Arduino не компилируется
@@ -391,6 +447,8 @@ void setupWeb() {
                ",\"ebu\":" + String(ebuSeen ? (int)ebu4 : 0) +
                ",\"spd\":" + String(ebu5) +
                ",\"otaN\":" + String(countOtaPartitions()) +
+               ",\"logOn\":" + String(logEnabled ? 1 : 0) +
+               ",\"logN\":" + String(logCnt) +
                ",\"log\":\"" + logText() + "\"}";
     j.replace("\n", "\\n");     // экранируем переводы строк для JSON
     server.send(200, "application/json", j);
@@ -424,7 +482,7 @@ void setupWeb() {
         String fn = up.filename;
         if (!fn.endsWith(".bin")) {
           // кавычек внутри сообщения нет — чтобы JSON оставался валидным
-          snprintf(otaMsg, sizeof(otaMsg), "ОТКАЗ: файл не .bin — выбран файл «%s». Нужен cruiz_granta_v3_2.ino.bin из Скетч -> Экспорт скомпилированного бинарника.", fn.c_str());
+          snprintf(otaMsg, sizeof(otaMsg), "ОТКАЗ: файл не .bin — выбран файл «%s». Нужен cruiz_granta_v3_4.ino.bin из Скетч -> Экспорт скомпилированного бинарника.", fn.c_str());
           return;                       // Update не начинаем — тело WebServer потребит сам
         }
         if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
