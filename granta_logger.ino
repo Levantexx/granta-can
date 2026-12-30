@@ -57,8 +57,8 @@ uint8_t cksum(uint8_t b0, uint8_t b1) {
 // ---------- CAN ----------
 bool canInit() {
   twai_general_config_t g = TWAI_GENERAL_CONFIG_DEFAULT((gpio_num_t)CAN_TX_PIN, (gpio_num_t)CAN_RX_PIN, TWAI_MODE_NORMAL);
-  twai_timing_config_t  t = TWAI_BAUD_500KBPS;
-  twai_filter_config_t  f = TWAI_FILTER_ACCEPT_ALL;
+  twai_timing_config_t  t = TWAI_TIMING_CONFIG_500KBITS();
+  twai_filter_config_t  f = TWAI_FILTER_CONFIG_ACCEPT_ALL();
   return twai_driver_install(&g, &t, &f) == ESP_OK && twai_start() == ESP_OK;
 }
 
@@ -106,7 +106,7 @@ void pollCan() {
 
 // ---------- Прогон: таблица тестов ----------
 // b2 = -1 → автоподстановка КС; 0xFF в b0 → спецшаг PERIOD
-struct Step { const char* name; uint8_t b0, b1; int8_t b2; uint8_t reps; };
+struct Step { const char* name; uint8_t b0, b1; int16_t b2; uint8_t reps; };
 const Step RUN[] = {
   {"T0a б0=40 сам: лампа круиза?",      0x40, 0x00, -1, 3},
   {"T0b б0=80 сам: лампа ограничителя?", 0x80, 0x00, -1, 3},
@@ -258,6 +258,9 @@ const char* otaErrText(int e) {
   }
 }
 
+// ---------- Веб ----------
+WebServer server(80);
+
 const char OTA_HTML[] PROGMEM = R"rawliteral(
 <!DOCTYPE html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -315,7 +318,6 @@ char     otaMsg[200] = "";
 uint32_t otaRebootAt = 0;
 
 // ---------- Веб ----------
-WebServer server(80);
 String htmlPage() {
   String p = "<!DOCTYPE html><html><head><meta charset=utf-8><title>Granta CAN probe</title>"
     "<meta name=viewport content='width=device-width,initial-scale=1'></head>"
@@ -345,6 +347,8 @@ void fsSave() {
   static uint32_t lastSave = 0;
   if (millis() - lastSave < 15000) return;
   lastSave = millis();
+  if (LittleFS.totalBytes() - LittleFS.usedBytes() < 8000)  // место кончается — начинаем файл заново
+    LittleFS.remove("/log.txt");
   uint32_t from = (logTotal > LOG_LINES) ? logTotal - LOG_LINES : 0;
   fsFile = LittleFS.open("/log.txt", FILE_APPEND);
   if (!fsFile) return;
@@ -355,7 +359,7 @@ void fsSave() {
 
 void setup() {
   Serial.begin(115200);
-  logln("=== granta_can_probe v2, старт ===");
+  logln("=== granta_can_probe v2.1, старт ===");
   if (!LittleFS.begin(true)) logln("LittleFS: недоступен, лог только в RAM");
   if (!canInit()) { logln("TWAI: ОШИБКА инициализации (проверь RX16/TX17)"); }
   else logln("TWAI: OK, 500 kbit/s");
@@ -413,7 +417,11 @@ void setup() {
   server.on("/run", []() { startRun(); server.send(200, "text/plain", "OK"); });
   server.on("/stop", []() { stopRun(); server.send(200, "text/plain", "OK"); });
   server.on("/bg", []() { backgroundOn = !backgroundOn; server.send(200, "text/plain", backgroundOn ? "BG ON" : "BG OFF"); });
-  server.on("/bgms", []() { BG_PERIOD_MS = server.arg("ms").toInt(); server.send(200, "text/plain", "OK"); });
+  server.on("/bgms", []() {
+    uint32_t ms = server.arg("ms").toInt();
+    if (ms >= 20 && ms <= 60000) BG_PERIOD_MS = ms;
+    server.send(200, "text/plain", String("BG = ") + BG_PERIOD_MS + " мс");
+  });
   server.on("/clr", []() { logHead = 0; logTotal = 0; LittleFS.remove("/log.txt"); server.send(200, "text/plain", "OK"); });
   server.on("/log", []() {
     uint32_t since = server.arg("since").toInt();
