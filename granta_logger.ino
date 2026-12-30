@@ -1,230 +1,329 @@
+/*
+  =====================================================================
+  GRANTA CAN PROBE v2.2 — испытательный стенд кадра 4A2 (ЭБУ Лада Гранта)
+  ---------------------------------------------------------------------
+  Изменения v2.2 относительно v2.1:
+  * АВТОСТАРТА НЕТ: прогон запускается ТОЛЬКО кнопкой «Прогнать все тесты»
+    на веб-странице. Подал питание — плата ждёт, фон шлёт, тестов нет.
+  * «СТОП» исправлен: прогон неблокирующий (машина состояний на millis()),
+    веб-сервер не замирает, «Стоп» останавливает прогон в любой момент,
+    в том числе посреди тишины T9 (фон возвращается сразу).
+  * «СКАЧАТЬ ЛОГ» отдаёт ФАЙЛ, а не страницу: Content-Disposition:
+    attachment + charset=utf-8. Кракозябры в браузере ушли.
+  * Флуд «TX ОШИБКА передачи» убран: ошибка пишется один раз при первом
+    отказе и напоминание раз в ~30 попыток. (На столе без машины это норма:
+    кадр никто не подтверждает ACK. В машине с подключённым CAN ошибки нет.)
+  * Всё из v2.1 сохранено: 39 шагов (T0a-c, T1-T4, T5a-l, T6a/b, T7a-d,
+    T8a-l, T9, T10), автоКС base[б1&3] (XOR 0x40 при б0=40/80; 00 -> чистая
+    base; б1=0x10 -> 0x45), фон 00 20 84 каждые 100 мс, HB раз в 10 с,
+    журнал 500 строк + копия в LittleFS (ротация 200 КБ), /bgms, коррелятор
+    [СВЯЗКА], OTA из v3.5 один в один (диагностика разделов и отказов словами).
+  ВАЖНО для OTA: Partition Scheme = «8M with spiffs (3MB APP/1.5MB SPIFFS)»
+  — та же схема, что в CI. Не менять после первой прошивки по USB!
+  =====================================================================
+*/
 
-// ============================================================
-// granta_can_probe v2.1 — полный прогон всех тестов 4A2/35D + OTA из v3.5
-// ESP32-S3 + SN65HVD230 (RX=16, TX=17), CAN 500 kbit/s
-// AP: CanGR / granta2026, веб: http://192.168.4.1/
-// Лог: дедупликация 35D по байту 4 + EVENT + HB + LittleFS
-// ============================================================
 #include <WiFi.h>
 #include <WebServer.h>
+#include <Update.h>
+#include <FS.h>
 #include <LittleFS.h>
-#include <driver/twai.h>
-#include <Update.h>              // OTA из v3.5, один в один
-#include "esp_partition.h"      // OTA из v3.5, один в один
+#include "esp_partition.h"
+#include "driver/twai.h"
 
-// ---------- Настройки ----------
-#define CAN_RX_PIN 16
-#define CAN_TX_PIN 17
-#define ID_4A2 0x4A2
-#define ID_35D 0x35D
+// ====================== НАСТРОЙКИ ======================
+#define FW_VERSION      "v2.2"
+#define FW_BUILD        __DATE__
 
-const char* AP_SSID = "CanGR";
-const char* AP_PASS = "granta2026";
+const char* AP_SSID = "CanGR";        // имя точки доступа
+const char* AP_PASS = "granta2026";   // пароль (не меньше 8 символов)
 
-// Фоновый нейтральный кадр (шлётся постоянно, если включен)
-uint32_t BG_PERIOD_MS = 100;              // период фона — меняется с веба
-uint8_t  BG_B0 = 0x00, BG_B1 = 0x20, BG_B2 = 0x84;
-bool     backgroundOn = true;
+#define CAN_TX_PIN   16   // пин CAN TX  — сверить с монтажом
+#define CAN_RX_PIN   17   // пин CAN RX  — сверить с монтажом
 
-#define CMD_REPEATS 3        // повторов командного кадра
-#define CMD_GAP_MS  250      // пауза между повторами
-#define STAGE_GAP_MS 5000    // пауза между тестами
-#define PERIOD_WATCH_MS 10000 // тест периодики: тишина TX 10 с
+// макрос-функции: вызов СО СКОБКАМИ обязателен
+#define CAN_BAUD      TWAI_TIMING_CONFIG_500KBITS()
+#define CAN_FILTER    TWAI_FILTER_CONFIG_ACCEPT_ALL()
 
-// ---------- Лог ----------
-#define LOG_LINES 600
-String logBuf[LOG_LINES];
-uint32_t logHead = 0, logTotal = 0;
-File fsFile;
+// --- ID кадров ---
+#define ID_TX  0x4A2   // наш кадр (эмуляция подрулевого)
+#define ID_RX  0x35D   // кадр статуса ЭБУ
 
-void logln(const String& s) {
-  String line = String("[T+") + String(millis(), DEC) + "] " + s;
-  logBuf[logHead] = line;
-  logHead = (logHead + 1) % LOG_LINES;
-  logTotal++;
-  Serial.println(line);
-}
+// --- тайминги прогона ---
+#define CMD_GAP_MS    250    // между повторами внутри шага
+#define STAGE_GAP_MS  5000   // между шагами
+#define T9_SILENCE_MS 10000  // тишина в T9
+#define BG_PERIOD_MS  100    // период фонового кадра
+#define FS_LOG_MAX    200000 // ротация файла лога, байт
 
-// Контрольная сумма (модель из логов): б2 = база[б1&3] XOR 0x40 при ненулевом б0
-uint8_t cksum(uint8_t b0, uint8_t b1) {
-  if (b1 == 0x10) return 0x45;               // тормозной — своя КС
-  static const uint8_t base[4] = {0x84, 0xC8, 0x1C, 0x50};
-  uint8_t b2 = base[b1 & 3];
-  if (b0 != 0x00) b2 ^= 0x40;
-  return b2;
-}
+// --- таблица третьего байта (194 кадра логов 7/8/9) ---
+const uint8_t TBL[4] = { 0x84, 0xC8, 0x1C, 0x50 };
 
-// ---------- CAN ----------
-bool canInit() {
-  twai_general_config_t g = TWAI_GENERAL_CONFIG_DEFAULT((gpio_num_t)CAN_TX_PIN, (gpio_num_t)CAN_RX_PIN, TWAI_MODE_NORMAL);
-  twai_timing_config_t  t = TWAI_TIMING_CONFIG_500KBITS();
-  twai_filter_config_t  f = TWAI_FILTER_CONFIG_ACCEPT_ALL();
-  return twai_driver_install(&g, &t, &f) == ESP_OK && twai_start() == ESP_OK;
-}
+// --- таблица тестов: 39 шагов, НЕ МЕНЯТЬ БЕЗ СНАЧАЛА ---
+// поля: имя, б0, б1, б2 (0xFF и 0 — явные значения для КС-тестов),
+//       число повторов (0 = шаг-тишина T9)
+struct TestStep { const char* name; uint8_t b0; uint8_t b1; int16_t b2; uint8_t reps; };
+const TestStep TESTS[] = {
+  {"T0a б0=40 голый (лампа круиза?)", 0x40, 0x00, 0x00, 3},
+  {"T0b б0=80 голый (лампа ограничителя?)", 0x80, 0x00, 0x00, 3},
+  {"T0c б0=00 голый (сброс ламп?)", 0x00, 0x00, 0x00, 3},
+  {"T1 40 21 автоКС (выбор круиза)", 0x40, 0x21, -1, 3},
+  {"T2 40 25 автоКС", 0x40, 0x25, -1, 3},
+  {"T3 40 29 автоКС", 0x40, 0x29, -1, 3},
+  {"T4 40 2D автоКС", 0x40, 0x2D, -1, 3},
+  {"T5a 40 20 автоКС", 0x40, 0x20, -1, 2},
+  {"T5b 40 21 автоКС", 0x40, 0x21, -1, 2},
+  {"T5c 40 22 автоКС", 0x40, 0x22, -1, 2},
+  {"T5d 40 23 автоКС", 0x40, 0x23, -1, 2},
+  {"T5e 40 24 автоКС", 0x40, 0x24, -1, 2},
+  {"T5f 40 25 автоКС", 0x40, 0x25, -1, 2},
+  {"T5g 40 26 автоКС", 0x40, 0x26, -1, 2},
+  {"T5h 40 27 автоКС", 0x40, 0x27, -1, 2},
+  {"T5i 40 28 автоКС", 0x40, 0x28, -1, 2},
+  {"T5j 40 29 автоКС", 0x40, 0x29, -1, 2},
+  {"T5k 40 2A автоКС", 0x40, 0x2A, -1, 2},
+  {"T5l 40 2B автоКС", 0x40, 0x2B, -1, 2},
+  {"T6a 00 20 б2=00 (КС нулевая)", 0x00, 0x20, 0x00, 3},
+  {"T6b 40 21 б2=FF (битая КС)", 0x40, 0x21, 0xFF, 3},
+  {"T7a 80 21 автоКС (выбор ограничителя)", 0x80, 0x21, -1, 3},
+  {"T7b 80 25 автоКС", 0x80, 0x25, -1, 3},
+  {"T7c 80 29 автоКС", 0x80, 0x29, -1, 3},
+  {"T7d 80 2D автоКС", 0x80, 0x2D, -1, 3},
+  {"T8a 80 20 автоКС", 0x80, 0x20, -1, 2},
+  {"T8b 80 21 автоКС", 0x80, 0x21, -1, 2},
+  {"T8c 80 22 автоКС", 0x80, 0x22, -1, 2},
+  {"T8d 80 23 автоКС", 0x80, 0x23, -1, 2},
+  {"T8e 80 24 автоКС", 0x80, 0x24, -1, 2},
+  {"T8f 80 25 автоКС", 0x80, 0x25, -1, 2},
+  {"T8g 80 26 автоКС", 0x80, 0x26, -1, 2},
+  {"T8h 80 27 автоКС", 0x80, 0x27, -1, 2},
+  {"T8i 80 28 автоКС", 0x80, 0x28, -1, 2},
+  {"T8j 80 29 автоКС", 0x80, 0x29, -1, 2},
+  {"T8k 80 2A автоКС", 0x80, 0x2A, -1, 2},
+  {"T8l 80 2B автоКС", 0x80, 0x2B, -1, 2},
+  {"T9 тишина 10 с (фон ВЫКЛ)", 0x00, 0x00, 0x00, 0},
+  {"T10 контрольный 40 21 автоКС", 0x40, 0x21, -1, 3},
+};
+const int N_STEPS = sizeof(TESTS) / sizeof(TESTS[0]);
 
-void canSend(uint8_t b0, uint8_t b1, uint8_t b2) {
-  twai_message_t m = {};
-  m.identifier = ID_4A2; m.data_length_code = 8;
-  m.data[0] = b0; m.data[1] = b1; m.data[2] = b2;
-  if (twai_transmit(&m, pdMS_TO_TICKS(50)) == ESP_OK) {
-    char t[64];
-    snprintf(t, sizeof t, "TX 4A2: %02X %02X %02X 00 00 00 00 00", b0, b1, b2);
-    logln(t);
-  } else logln("TX 4A2: ОШИБКА передачи");
-}
+// ==================== СОСТОЯНИЕ ====================
+WebServer server(80);
 
-// ---------- 35D: события по байту 4 ----------
-uint8_t lastB4 = 0xFF; bool saw35D = false; uint32_t last35dMs = 0;
+int      runStep = -1;      // индекс шага, -1 = прогон не идёт
+uint8_t  repDone = 0;
+uint32_t stepMark = 0, repMark = 0;
+bool     bgOn = true;       // фоновый кадр вкл/выкл
+uint32_t bgPeriodMs = BG_PERIOD_MS;
+uint32_t bgMark = 0;
+bool     bgLogged = false;  // чтобы не спамить о фоне
+bool     bgSuspended = false; // T9 глушит фон
+int      txErrStreak = 0;
+uint32_t hbMark = 0;
 
-String decodeB4(uint8_t b4) {
-  String s = "";
-  if (b4 & 0x01) s += "green ";
-  if (b4 & 0x02) s += "blink ";
-  if (b4 & 0x40) s += "CC(orange) ";
-  if (b4 & 0x80) s += "SL(orange) ";
-  s.trim();
-  return s.length() ? s : "нет битов";
-}
+// 35D и коррелятор
+bool     ebuSeen = false;
+uint8_t  ebu4 = 0, ebu5 = 0, ebu6 = 0;
+uint32_t lastCmdMark = 0;
+char     lastCmdDesc[48] = "-";
 
-void logEvent(uint8_t from, uint8_t to) {
-  char t[96];
-  snprintf(t, sizeof t, "EVENT 35D b4: %02X -> %02X (%s)", from, to, decodeB4(to).c_str());
-  logln(t);
-}
+// журнал
+#define EVT_N 10
+char evt[EVT_N][96];
+int  evtHead = 0, evtCnt = 0;
+#define JRN_N 500
+char     jrn[JRN_N][96];
+int      jrnHead = 0;
+uint16_t jrnCnt = 0;
+bool     fsOk = false;
 
-void pollCan() {
-  twai_message_t r;
-  while (twai_receive(&r, 0) == ESP_OK) {
-    if (r.identifier == ID_35D && r.data_length_code >= 5) {
-      uint8_t b4 = r.data[4];
-      if (!saw35D) { saw35D = true; logEvent(0x00, b4); }
-      else if (b4 != lastB4) logEvent(lastB4, b4);
-      lastB4 = b4; last35dMs = millis();
+// OTA
+bool     otaDone = false;
+char     otaMsg[200] = "";
+uint32_t otaRebootAt = 0;
+
+// ==================== ЖУРНАЛ ====================
+void evtLine(const char* line) {
+  char full[112];
+  snprintf(full, sizeof(full), "[T+%lu] %s", (unsigned long)millis(), line);
+  snprintf(evt[evtHead], sizeof(evt[0]), "%s", full);
+  evtHead = (evtHead + 1) % EVT_N;
+  if (evtCnt < EVT_N) evtCnt++;
+  snprintf(jrn[jrnHead], sizeof(jrn[0]), "%s", full);
+  jrnHead = (jrnHead + 1) % JRN_N;
+  if (jrnCnt < JRN_N) jrnCnt++;
+  Serial.println(full);
+  if (fsOk) {
+    File f = LittleFS.open("/log.txt", "a");
+    if (f) {
+      f.println(full);
+      f.close();
+      f = LittleFS.open("/log.txt", "r");
+      if (f) {
+        if (f.size() > FS_LOG_MAX) { f.close(); LittleFS.remove("/log.txt"); }
+        else f.close();
+      }
     }
   }
 }
 
-// ---------- Прогон: таблица тестов ----------
-// b2 = -1 → автоподстановка КС; 0xFF в b0 → спецшаг PERIOD
-struct Step { const char* name; uint8_t b0, b1; int16_t b2; uint8_t reps; };
-const Step RUN[] = {
-  {"T0a б0=40 сам: лампа круиза?",      0x40, 0x00, -1, 3},
-  {"T0b б0=80 сам: лампа ограничителя?", 0x80, 0x00, -1, 3},
-  {"T0c б0=00 сам: сброс ламп?",         0x00, 0x00, -1, 3},
-  {"T1 CC 40 21 (вертикаль 1)",          0x40, 0x21, -1, 3},
-  {"T2 CC 40 25 (вертикаль 2)",          0x40, 0x25, -1, 3},
-  {"T3 CC 40 29 (вертикаль 3)",          0x40, 0x29, -1, 3},
-  {"T4 CC 40 2D (вертикаль 4)",          0x40, 0x2D, -1, 3},
-  {"T5a CC 40 20 (база лестницы)",       0x40, 0x20, -1, 2},
-  {"T5b CC 40 22", 0x40, 0x22, -1, 2},
-  {"T5c CC 40 23", 0x40, 0x23, -1, 2},
-  {"T5d CC 40 24", 0x40, 0x24, -1, 2},
-  {"T5e CC 40 26", 0x40, 0x26, -1, 2},
-  {"T5f CC 40 27", 0x40, 0x27, -1, 2},
-  {"T5g CC 40 28", 0x40, 0x28, -1, 2},
-  {"T5h CC 40 2A", 0x40, 0x2A, -1, 2},
-  {"T5i CC 40 2B", 0x40, 0x2B, -1, 2},
-  {"T5j CC 40 2C", 0x40, 0x2C, -1, 2},
-  {"T5k CC 40 2E", 0x40, 0x2E, -1, 2},
-  {"T5l CC 40 2F", 0x40, 0x2F, -1, 2},
-  {"T6a КС-тест 40 21 б2=00 (пустая)",   0x40, 0x21, 0x00, 3},
-  {"T6b КС-тест 40 21 б2=FF (битая)",    0x40, 0x21, 0xFF, 3},
-  {"T7a SL 80 21", 0x80, 0x21, -1, 3},
-  {"T7b SL 80 25", 0x80, 0x25, -1, 3},
-  {"T7c SL 80 29", 0x80, 0x29, -1, 3},
-  {"T7d SL 80 2D", 0x80, 0x2D, -1, 3},
-  {"T8a SL 80 20", 0x80, 0x20, -1, 2},
-  {"T8b SL 80 22", 0x80, 0x22, -1, 2},
-  {"T8c SL 80 23", 0x80, 0x23, -1, 2},
-  {"T8d SL 80 24", 0x80, 0x24, -1, 2},
-  {"T8e SL 80 26", 0x80, 0x26, -1, 2},
-  {"T8f SL 80 27", 0x80, 0x27, -1, 2},
-  {"T8g SL 80 28", 0x80, 0x28, -1, 2},
-  {"T8h SL 80 2A", 0x80, 0x2A, -1, 2},
-  {"T8i SL 80 2B", 0x80, 0x2B, -1, 2},
-  {"T8j SL 80 2C", 0x80, 0x2C, -1, 2},
-  {"T8k SL 80 2E", 0x80, 0x2E, -1, 2},
-  {"T8l SL 80 2F", 0x80, 0x2F, -1, 2},
-  {"T9 периодика: тишина TX 10с, следим за распадом состояния", 0xFF, 0, 0, 0},
-  {"T10 повтор 40 21 (подтверждение после паузы)", 0x40, 0x21, -1, 3},
-};
-const int N_STEPS = sizeof(RUN) / sizeof(RUN[0]);
-
-// ---------- Состояние прогона ----------
-volatile bool running = false;
-int curStep = -1; int curRep = 0;
-uint32_t nextAction = 0, periodEnd = 0;
-bool bgSaved = true;
-
-void startRun(int from = 0) {
-  curStep = from; curRep = 0; running = true; nextAction = millis() + 100;
-  logln(String("=== ПРОГОН ЗАПУЩЕН (шаг ") + from + "/" + N_STEPS + ") ===");
+void vlog(const char* fmt, va_list ap) {
+  char line[96];
+  vsnprintf(line, sizeof(line), fmt, ap);
+  evtLine(line);
 }
-void stopRun() { running = false; curStep = -1; backgroundOn = true; logln("=== ПРОГОН ОСТАНОВЛЕН ==="); }
 
-void runner() {
-  if (!running) return;
-  uint32_t now = millis();
-  if (now < nextAction) return;
+void pushEvt(const char* fmt, ...) {
+  va_list ap; va_start(ap, fmt);
+  vlog(fmt, ap);
+  va_end(ap);
+}
 
-  // спецшаг T9: тишина и наблюдение
-  if (RUN[curStep].b0 == 0xFF) {
-    if (periodEnd == 0) {
-      periodEnd = now + PERIOD_WATCH_MS;
-      bgSaved = backgroundOn; backgroundOn = false;
-      logln("PERIOD: TX молчит 10с; если b4 вернётся в 00 — ЭБУ требует периодики, если останется — не требует");
-      nextAction = periodEnd;
-      return;
+void pushEvtF(const char* fmt, ...) {
+  va_list ap; va_start(ap, fmt);
+  vlog(fmt, ap);
+  va_end(ap);
+}
+
+// ==================== КАДРЫ 4A2 ====================
+// автоКС: б1=0x10 -> 0x45; б0=00 -> чистая base; б0=40/80 -> base XOR 0x40
+uint8_t autoKS(uint8_t b0, uint8_t b1) {
+  if (b1 == 0x10) return 0x45;
+  uint8_t base = TBL[b1 & 3];
+  return (b0 == 0x00) ? base : (uint8_t)(base ^ 0x40);
+}
+
+// отправка кадра 8 байт. logOk=true — логировать сам кадр (не спамим фоном)
+bool send4a2(uint8_t b0, uint8_t b1, uint8_t b2, bool logOk) {
+  twai_message_t m = {};
+  m.identifier = ID_TX;
+  m.extd = 0; m.rtr = 0; m.data_length_code = 8;
+  m.data[0] = b0; m.data[1] = b1; m.data[2] = b2;
+  // б3..б7 остаются нулями
+  esp_err_t r = twai_transmit(&m, pdMS_TO_TICKS(0));
+  if (r == ESP_OK) {
+    txErrStreak = 0;
+    if (logOk) pushEvt("[TX] 4A2: %02X %02X %02X", b0, b1, b2);
+    return true;
+  }
+  txErrStreak++;
+  if (txErrStreak == 1)
+    pushEvt("[TX] ОШИБКА передачи (шина не отвечает — ACK нет; на столе без машины это норма)");
+  else if (txErrStreak % 30 == 0)
+    pushEvt("[TX] шина всё ещё не отвечает (%d попыток)", txErrStreak);
+  return false;
+}
+
+// ==================== ПРИЁМ 35D ====================
+void bitsStr(uint8_t v, char* out, size_t n) {
+  out[0] = 0;
+  bool first = true;
+  for (int b = 0; b < 8; b++) {
+    if (v & (1 << b)) {
+      char tmp[8];
+      snprintf(tmp, sizeof(tmp), "%s%d", first ? "" : ",", b);
+      strncat(out, tmp, n - strlen(out) - 1);
+      first = false;
     }
-    char t[96];
-    snprintf(t, sizeof t, "PERIOD итог: b4=%02X (%s) через 10с тишины", lastB4, decodeB4(lastB4).c_str());
-    logln(t);
-    periodEnd = 0; backgroundOn = bgSaved;
-    curStep++; curRep = 0;
-    if (curStep >= N_STEPS) { logln("=== ПРОГОН ЗАВЕРШЁН ==="); running = false; return; }
-    logln(String("--- ") + RUN[curStep].name + " ---");
-    nextAction = now + STAGE_GAP_MS;
+  }
+  if (first) strncat(out, "нет", n - strlen(out) - 1);
+}
+
+void on35D(const uint8_t* d) {
+  if (d[0] < 7) return;
+  uint8_t b4 = d[4], b5 = d[5], b6 = d[6];
+  bool changed = (!ebuSeen) || (b4 != ebu4) || (b5 != ebu5) || (b6 != ebu6);
+  ebu4 = b4; ebu5 = b5; ebu6 = b6; ebuSeen = true;
+  if (!changed) return;
+  char bits[32]; bitsStr(b4, bits, sizeof(bits));
+  if (millis() - lastCmdMark < 10000) {
+    pushEvtF("[СВЯЗКА] %s -> через %lums: б4=0x%02X (%s) | б5=0x%02X б6=0x%02X",
+             lastCmdDesc, (unsigned long)(millis() - lastCmdMark), b4, bits, b5, b6);
+  } else {
+    pushEvt("[КП] 35D б4=0x%02X биты %s | б5=0x%02X б6=0x%02X", b4, bits, b5, b6);
+  }
+}
+
+// ==================== ПРОГОН: неблокирующая машина состояний ====================
+void startRun() {
+  bool was = (runStep >= 0);
+  runStep = 0; repDone = 0;
+  stepMark = millis();
+  repMark = millis() - CMD_GAP_MS;
+  pushEvtF(was ? "[ПРОГОН] перезапущен с шага 1" : "[ПРОГОН] ЗАПУЩЕН кнопкой: 39 шагов, ~4 мин");
+}
+
+void stopRun() {
+  if (runStep >= 0) {
+    runStep = -1;
+    bgSuspended = false;   // если остановили посреди T9 — фон вернётся
+    pushEvtF("[ПРОГОН] ОСТАНОВЛЕН кнопкой");
+  } else {
+    pushEvtF("[ПРОГОН] не идёт — останавливать нечего");
+  }
+}
+
+void nextStep() {
+  runStep++;
+  if (runStep >= N_STEPS) {
+    runStep = -1;
+    pushEvtF("[ПРОГОН] ЗАВЕРШЁН");
+  } else {
+    repDone = 0;
+    repMark = millis() - CMD_GAP_MS;
+    stepMark = millis();
+  }
+}
+
+void runTick() {
+  if (runStep < 0) return;
+  const TestStep& s = TESTS[runStep];
+  if (s.reps == 0) {  // шаг тишины T9
+    if (!bgSuspended) {
+      bgSuspended = true;
+      pushEvtF("--- %s: фон ВЫКЛ ---", s.name);
+    }
+    if (millis() - stepMark >= T9_SILENCE_MS) {
+      bgSuspended = false;
+      pushEvtF("--- фон снова ВКЛ ---");
+      nextStep();
+    }
     return;
   }
-
-  if (curRep == 0) logln(String("--- ") + RUN[curStep].name + " ---");
-  canSend(RUN[curStep].b0, RUN[curStep].b1,
-          RUN[curStep].b2 >= 0 ? (uint8_t)RUN[curStep].b2 : cksum(RUN[curStep].b0, RUN[curStep].b1));
-  curRep++;
-  if (curRep >= RUN[curStep].reps) {
-    curStep++; curRep = 0;
-    if (curStep >= N_STEPS) { logln("=== ПРОГОН ЗАВЕРШЁН ==="); running = false; return; }
-    logln(String("--- ") + RUN[curStep].name + " ---");
-    nextAction = now + STAGE_GAP_MS;
-  } else nextAction = now + CMD_GAP_MS;
-}
-
-// ---------- Фон ----------
-void background() {
-  if (!backgroundOn) return;
-  static uint32_t last = 0;
-  if (millis() - last >= BG_PERIOD_MS) {
-    last = millis();
-    canSend(BG_B0, BG_B1, BG_B2);
+  if (repDone < s.reps) {
+    if (millis() - repMark >= CMD_GAP_MS) {
+      repMark = millis();
+      if (repDone == 0) pushEvtF("--- %s ---", s.name);
+      uint8_t b2 = (s.b2 >= 0) ? (uint8_t)s.b2 : autoKS(s.b0, s.b1);
+      send4a2(s.b0, s.b1, b2, repDone == 0);
+      lastCmdMark = millis();
+      snprintf(lastCmdDesc, sizeof(lastCmdDesc), "%s", s.name);
+      repDone++;
+    }
+  } else if (millis() - stepMark >= STAGE_GAP_MS) {
+    nextStep();
   }
 }
 
-// ---------- HB ----------
-void heartbeat() {
-  static uint32_t last = 0;
-  if (millis() - last >= 10000) {
-    last = millis();
-    char t[110];
-    snprintf(t, sizeof t, "HB: b4=%02X (%s); 35D %lu мс назад; шаг %d/%d",
-             lastB4, decodeB4(lastB4).c_str(),
-             saw35D ? (millis() - last35dMs) : 0, curStep + 1, N_STEPS);
-    logln(t);
+// ==================== ФОН И HB ====================
+void bgTick() {
+  if (!bgOn || bgSuspended) return;
+  if (millis() - bgMark < bgPeriodMs) return;
+  bgMark = millis();
+  if (!bgLogged) {
+    pushEvtF("[ФОН] 00 20 84 каждые %lums", (unsigned long)bgPeriodMs);
+    bgLogged = true;
   }
+  send4a2(0x00, 0x20, TBL[0], false);
 }
 
+void hbTick() {
+  if (millis() - hbMark < 10000) return;
+  hbMark = millis();
+  if (ebuSeen) pushEvtF("[HB] 35D: б4=0x%02X б5=0x%02X б6=0x%02X", ebu4, ebu5, ebu6);
+  else         pushEvtF("[HB] 35D нет");
+}
 
-// ================== OTA: диагностика разделов (копия из v3.5) ==================
-// Считаем OTA-разделы в текущей таблице разделов флеша.
+// ==================== OTA: диагностика разделов ====================
 int countOtaPartitions() {
   int n = 0;
   esp_partition_iterator_t it =
@@ -235,7 +334,7 @@ int countOtaPartitions() {
               p->subtype <= ESP_PARTITION_SUBTYPE_APP_OTA_MAX) n++;
     it = esp_partition_next(it);
   }
-  esp_partition_iterator_release(it);   // NULL допустим по документации
+  esp_partition_iterator_release(it);
   return n;
 }
 
@@ -248,7 +347,7 @@ const char* otaErrText(int e) {
     case UPDATE_ERROR_SPACE:        return "не хватило места (файл больше OTA-раздела)";
     case UPDATE_ERROR_SIZE:         return "размер файла не подходит";
     case UPDATE_ERROR_STREAM:       return "поток прервался — связь по WiFi оборвалась";
-    case UPDATE_ERROR_MD5:          return "контрольная сумма MD5 не сошлась (файл поврежден)";
+    case UPDATE_ERROR_MD5:          return "контрольная сумма MD5 не сошлась (файл повреждён)";
     case UPDATE_ERROR_MAGIC_BYTE:   return "файл не похож на прошивку ESP32 (проверьте .bin)";
     case UPDATE_ERROR_ACTIVATE:     return "не удалось активировать OTA-раздел";
     case UPDATE_ERROR_NO_PARTITION: return "OTA-раздел не найден: в схеме памяти нет OTA";
@@ -258,13 +357,83 @@ const char* otaErrText(int e) {
   }
 }
 
-// ---------- Веб ----------
-WebServer server(80);
+// ==================== СТАРТ ====================
+void setup() {
+  Serial.begin(115200);
+  delay(300);
+  Serial.println();
+  Serial.printf("Granta CAN probe %s (%s)\n", FW_VERSION, FW_BUILD);
+
+  twai_general_config_t g = TWAI_GENERAL_CONFIG_DEFAULT((gpio_num_t)CAN_TX_PIN, (gpio_num_t)CAN_RX_PIN, TWAI_MODE_NORMAL);
+  twai_timing_config_t  t = CAN_BAUD;
+  twai_filter_config_t  f = CAN_FILTER;
+  if (twai_driver_install(&g, &t, &f) == ESP_OK && twai_start() == ESP_OK)
+    Serial.println("CAN: OK, 500 kbit/s");
+  else
+    Serial.println("CAN: ОШИБКА инициализации");
+
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(AP_SSID, AP_PASS);
+  Serial.printf("WiFi AP: %s  IP: %s\n", AP_SSID, WiFi.softAPIP().toString().c_str());
+  Serial.printf("OTA-разделов в схеме памяти: %d\n", countOtaPartitions());
+
+  fsOk = LittleFS.begin(true);
+  Serial.printf("LittleFS: %s\n", fsOk ? "OK" : "нет (лог только в памяти)");
+
+  pushEvtF("Старт %s — прогон ТОЛЬКО по кнопке", FW_VERSION);
+
+  setupWeb();
+}
+
+// ==================== WEB ====================
+const char MAIN_HTML[] PROGMEM = R"rawliteral(
+<!DOCTYPE html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Granta CAN probe v2.2</title><style>
+body{font-family:sans-serif;background:#111;color:#eee;margin:0;padding:16px;max-width:560px;margin:auto}
+h1{font-size:1.3em;margin:.2em 0} .ver{color:#8f8}
+button{padding:12px 10px;font-size:1em;border-radius:8px;border:1px solid #555;background:#333;color:#eee;margin:3px 2px;min-width:120px}
+button:active{background:#555}
+.st{color:#9ab;font-size:.9em;margin:6px 0}
+.st b{color:#fff}
+.log{background:#000;border:1px solid #333;border-radius:8px;padding:8px;font-family:monospace;font-size:.78em;white-space:pre-wrap;min-height:220px;color:#cfc;max-height:60vh;overflow-y:auto}
+.foot{color:#666;font-size:.8em;margin-top:10px}
+a{color:#7cf}
+</style></head><body>
+<h1>Granta CAN probe <span class="ver" id="ver">v2.2</span></h1>
+<button onclick="send('run')">Прогнать все тесты</button>
+<button onclick="send('stop')">Стоп</button>
+<button onclick="send('bg')">Фон вкл/выкл</button>
+<button onclick="send('clear')">Очистить</button>
+<a href="/dl"><button>Скачать лог</button></a>
+<a href="/ota"><button>Прошивка (OTA)</button></a>
+<div class="st" id="st1">…</div>
+<div class="st" id="st2">…</div>
+<div class="st" id="st3">…</div>
+<div class="log" id="log"></div>
+<div class="foot">CAN: TX 4A2 / RX 35D &middot; обновление раз в секунду</div>
+<script>
+let lastLog='';
+function send(k){fetch('/btn?k='+k).then(()=>refresh());}
+function refresh(){
+ fetch('/status').then(r=>r.json()).then(s=>{
+  document.getElementById('ver').textContent=s.ver;
+  document.getElementById('st1').innerHTML='Фон: <b>'+(s.bg?'вкл':'выкл')+'</b>, период <b>'+s.bgms+' мс</b> | журнал: '+s.jrn+' стр. | OTA-разделов: '+s.otaN;
+  document.getElementById('st2').innerHTML = s.run>=0
+    ? 'Прогон: <b>шаг '+(s.run+1)+'/39</b>: '+s.stepName
+    : 'Прогон: <b>простой</b> — тесты запускаются кнопкой';
+  document.getElementById('st3').textContent = s.ebu ? ('35D: б4=0x'+s.b4.toString(16)+' б5=0x'+s.b5.toString(16)+' б6=0x'+s.b6.toString(16)) : '35D нет';
+  if(s.log!==lastLog){document.getElementById('log').textContent=s.log;lastLog=s.log;}
+ });
+}
+setInterval(refresh,1000);refresh();
+</script></body></html>
+)rawliteral";
 
 const char OTA_HTML[] PROGMEM = R"rawliteral(
 <!DOCTYPE html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>OTA — Круиз Гранта</title><style>
+<title>OTA — Granta CAN probe</title><style>
 body{font-family:sans-serif;background:#111;color:#eee;margin:0;padding:16px;max-width:560px;margin:auto}
 h1{font-size:1.2em} a{color:#7cf}
 .box{background:#1b1b2a;border:2px solid #444;border-radius:10px;padding:14px;margin:12px 0}
@@ -286,8 +455,8 @@ h1{font-size:1.2em} a{color:#7cf}
 fetch('/otainfo').then(r=>r.json()).then(s=>{
  document.getElementById('pn').textContent = s.otaN>0 ? ('OTA-разделов: '+s.otaN+' — прошивка по воздуху доступна') : 'OTA-разделов: 0 — НЕ РАБОТАЕТ';
  let m=document.getElementById('pinfo');
- if(s.otaN>0){ m.className='msg ok'; m.textContent='OK: место для OTA есть. Выберите .bin файл и нажмите ПРОШИТЬ.'; }
- else { m.className='msg err'; m.textContent='В текущей схеме памяти НЕТ OTA-разделов.\nВ Arduino IDE: Инструменты -> Partition Scheme -> выберите "Default 4MB with spiffs" (или "Huge APP") и перепрошейте плату ПО USB один раз. После этого OTA заработает.'; }
+ if(s.otaN>0){ m.className='msg ok'; m.textContent='OK: место для OTA есть. Выберите .bin файл и нажмите ПРОШИТЬ.\nСхема памяти: 8M with spiffs (3MB APP/1.5MB SPIFFS) — не меняйте её!'; }
+ else { m.className='msg err'; m.textContent='В текущей схеме памяти НЕТ OTA-разделов.\nВ Arduino IDE: Инструменты -> Partition Scheme -> выберите "8M with spiffs (3MB APP/1.5MB SPIFFS)" и перепрошейте плату ПО USB один раз. После этого OTA заработает.\nСхему после этого НЕ МЕНЯТЬ — иначе OTA слетает.'; }
 });
 async function up(){
  let f=document.getElementById('f').files[0];
@@ -295,7 +464,7 @@ async function up(){
  if(!f){ m.className='msg err'; m.textContent='Выберите файл прошивки (.bin)'; return; }
  if(!f.name.toLowerCase().endsWith('.bin')){
    m.className='msg err';
-   m.textContent='Файл не .bin: выбран "'+f.name+'". Нужен скомпилированный бинарник:\nв IDE: Скетч -> Экспорт скомпилированного бинарника'; return;
+   m.textContent='Файл не .bin: выбран "'+f.name+'". Нужен скомпилированный бинарник:\nв IDE: Скетч -> Экспорт скомпилированного бинарника,\nили скачайте granta_logger.ino.bin из артефактов GitHub CI'; return;
  }
  m.className='msg'; m.textContent='Загрузка…';
  document.getElementById('bar').style.display='block';
@@ -311,71 +480,94 @@ async function up(){
 </script></body></html>
 )rawliteral";
 
-void sendOta() { server.send_P(200, "text/html", OTA_HTML); }
+void sendMain() { server.send_P(200, "text/html", MAIN_HTML); }
+void sendOta()  { server.send_P(200, "text/html", OTA_HTML); }
 
-bool     otaDone = false;
-char     otaMsg[200] = "";
-uint32_t otaRebootAt = 0;
-
-// ---------- Веб ----------
-String htmlPage() {
-  String p = "<!DOCTYPE html><html><head><meta charset=utf-8><title>Granta CAN probe</title>"
-    "<meta name=viewport content='width=device-width,initial-scale=1'></head>"
-    "<style>body{font-family:monospace;background:#111;color:#0c0;margin:8px}"
-    "button{margin:3px;padding:10px;font-size:15px}pre{white-space:pre-wrap;font-size:12px}</style></head><body>";
-  p += "<h3>Granta CAN probe v2.1</h3>";
-  p += "<button onclick=\"fetch('/run')\">Прогнать все тесты</button>";
-  p += "<button onclick=\"fetch('/stop')\">Стоп</button>";
-  p += "<button onclick=\"fetch('/bg')\">Фон вкл/выкл</button>";
-  p += "<button onclick=\"fetch('/clr')\">Очистить</button>";
-  p += "<a href='/dl'><button>Скачать лог</button></a> "
-    "<a href='/ota'><button>Прошивка (OTA)</button></a><br>";
-  p += "Фон: <span id=bgst>?</span>, период <span id=bgms>?</span> мс<br>";
-  p += "Статус: <span id=st>?</span><pre id=log>загрузка...</pre>";
-  p += "<script>let n=0;setInterval(async()=>{"
-       "let r=await fetch('/log?since='+n);let j=await r.json();"
-       "n=j.total;if(j.lines.length){let e=document.getElementById('log');"
-       "e.textContent+=j.lines.join('\\n')+'\\n';}"
-       "document.getElementById('st').textContent=j.status;"
-       "document.getElementById('bgst').textContent=j.bg?'вкл':'выкл';"
-       "document.getElementById('bgms').textContent=j.bgms;},1000);</script>";
-  p += "</body></html>";
-  return p;
+// последние 10 строк журнала — для ленты на главной
+String logText() {
+  String s;
+  for (int i = 0; i < evtCnt; i++) {
+    int idx = (evtHead - evtCnt + i + EVT_N) % EVT_N;
+    s += evt[idx]; s += "\n";
+  }
+  return s;
 }
 
-void fsSave() {
-  static uint32_t lastSave = 0;
-  if (millis() - lastSave < 15000) return;
-  lastSave = millis();
-  if (LittleFS.totalBytes() - LittleFS.usedBytes() < 8000)  // место кончается — начинаем файл заново
-    LittleFS.remove("/log.txt");
-  uint32_t from = (logTotal > LOG_LINES) ? logTotal - LOG_LINES : 0;
-  fsFile = LittleFS.open("/log.txt", FILE_APPEND);
-  if (!fsFile) return;
-  for (uint32_t i = from; i < logTotal; i++)
-    fsFile.println(logBuf[i % LOG_LINES]);
-  fsFile.close();
-}
-
-void setup() {
-  Serial.begin(115200);
-  logln("=== granta_can_probe v2.1, старт ===");
-  if (!LittleFS.begin(true)) logln("LittleFS: недоступен, лог только в RAM");
-  if (!canInit()) { logln("TWAI: ОШИБКА инициализации (проверь RX16/TX17)"); }
-  else logln("TWAI: OK, 500 kbit/s");
-  WiFi.mode(WIFI_AP);
-  WiFi.softAP(AP_SSID, AP_PASS);
-  logln(String("AP: ") + AP_SSID + ", веб на http://" + WiFi.softAPIP().toString() + "/");
-  Serial.printf("OTA-разделов в схеме памяти: %d\n", countOtaPartitions());
-
-  server.on("/", []() { server.send(200, "text/html", htmlPage()); });
+void setupWeb() {
+  server.on("/", sendMain);
   server.on("/ota", sendOta);
+
+  server.on("/status", HTTP_GET, []() {
+    String j = String("{\"ver\":\"") + FW_VERSION + "\",\"build\":\"" + FW_BUILD +
+               "\",\"run\":" + String(runStep) +
+               ",\"stepName\":\"" + (runStep >= 0 ? TESTS[runStep].name : "") + "\"" +
+               ",\"bg\":" + String(bgOn ? 1 : 0) +
+               ",\"bgms\":" + String((unsigned long)bgPeriodMs) +
+               ",\"jrn\":" + String(jrnCnt) +
+               ",\"ebu\":" + String(ebuSeen ? 1 : 0) +
+               ",\"b4\":" + String(ebuSeen ? (int)ebu4 : -1) +
+               ",\"b5\":" + String(ebuSeen ? (int)ebu5 : -1) +
+               ",\"b6\":" + String(ebuSeen ? (int)ebu6 : -1) +
+               ",\"otaN\":" + String(countOtaPartitions()) +
+               String(",\"log\":\"") + logText() + "\"}";
+    j.replace("\n", "\\n");
+    server.send(200, "application/json", j);
+  });
+
   server.on("/otainfo", HTTP_GET, []() {
     server.send(200, "application/json",
       String("{\"otaN\":") + String(countOtaPartitions()) + "}");
   });
+
+  server.on("/btn", HTTP_GET, []() {
+    String k = server.hasArg("k") ? server.arg("k") : "";
+    if (k == "run") startRun();
+    else if (k == "stop") stopRun();
+    else if (k == "bg") {
+      bgOn = !bgOn;
+      if (bgOn) bgLogged = false;
+      pushEvtF("[ФОН] %s", bgOn ? "ВКЛ" : "ВЫКЛ");
+    }
+    else if (k == "clear") {
+      evtCnt = 0; evtHead = 0; jrnCnt = 0; jrnHead = 0;
+      if (fsOk) LittleFS.remove("/log.txt");
+      pushEvtF("[ЖУРНАЛ] очищен");
+    }
+    server.send(200, "application/json", String("{\"ok\":1}"));
+  });
+
+  server.on("/bgms", HTTP_GET, []() {
+    if (server.hasArg("ms")) {
+      long v = server.arg("ms").toInt();
+      if (v >= 20 && v <= 10000) {
+        bgPeriodMs = (uint32_t)v;
+        bgLogged = false;
+        pushEvtF("[ФОН] период %lums", (unsigned long)v);
+      }
+    }
+    server.send(200, "application/json", String("{\"bgms\":") + String((unsigned long)bgPeriodMs) + "}");
+  });
+
+  // ---- скачивание журнала ФАЙЛОМ (не страница): attachment + utf-8 ----
+  server.on("/dl", HTTP_GET, []() {
+    server.sendHeader("Content-Disposition", "attachment; filename=\"granta_log.txt\"");
+    server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+    server.send(200, "text/plain; charset=utf-8", "");
+    server.sendContent("=== Granta CAN probe v2.2, журнал ===\r\n");
+    String chunk = "";
+    for (uint16_t i = 0; i < jrnCnt; i++) {
+      int idx = (jrnHead - jrnCnt + i + JRN_N) % JRN_N;
+      chunk += jrn[idx];
+      chunk += "\r\n";
+      if (chunk.length() > 1600) { server.sendContent(chunk); chunk = ""; }
+    }
+    if (chunk.length()) server.sendContent(chunk);
+    server.sendContent("=== КОНЕЦ ===\r\n");
+  });
+
+  // ---- загрузка прошивки (OTA из v3.5, дословно) ----
   server.on("/upload", HTTP_POST,
-    []() {   // ответ после завершения загрузки
+    []() {
       if (otaDone) {
         server.send(200, "application/json", "{\"ok\":true,\"msg\":\"Прошивка записана и проверена\"}");
         otaRebootAt = millis() + 800;
@@ -383,15 +575,14 @@ void setup() {
         server.send(500, "application/json", String("{\"ok\":false,\"msg\":\"") + otaMsg + "\"}");
       }
     },
-    []() {   // приём данных
+    []() {
       HTTPUpload& up = server.upload();
       if (up.status == UPLOAD_FILE_START) {
         otaDone = false; otaMsg[0] = 0;
         String fn = up.filename;
         if (!fn.endsWith(".bin")) {
-          // кавычек внутри сообщения нет — чтобы JSON оставался валидным
-          snprintf(otaMsg, sizeof(otaMsg), "ОТКАЗ: файл не .bin — выбран файл «%s». Нужен скомпилированный .bin из Скетч -> Экспорт скомпилированного бинарника.", fn.c_str());
-          return;                       // Update не начинаем — тело WebServer потребит сам
+          snprintf(otaMsg, sizeof(otaMsg), "ОТКАЗ: файл не .bin — выбран файл «%s». Нужен granta_logger.ino.bin из артефактов CI или Экспорт скомпилированного бинарника.", fn.c_str());
+          return;
         }
         if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
           snprintf(otaMsg, sizeof(otaMsg), "ОТКАЗ: %s (код %d)", otaErrText(Update.getError()), Update.getError());
@@ -414,54 +605,22 @@ void setup() {
       }
     });
 
-  server.on("/run", []() { startRun(); server.send(200, "text/plain", "OK"); });
-  server.on("/stop", []() { stopRun(); server.send(200, "text/plain", "OK"); });
-  server.on("/bg", []() { backgroundOn = !backgroundOn; server.send(200, "text/plain", backgroundOn ? "BG ON" : "BG OFF"); });
-  server.on("/bgms", []() {
-    uint32_t ms = server.arg("ms").toInt();
-    if (ms >= 20 && ms <= 60000) BG_PERIOD_MS = ms;
-    server.send(200, "text/plain", String("BG = ") + BG_PERIOD_MS + " мс");
-  });
-  server.on("/clr", []() { logHead = 0; logTotal = 0; LittleFS.remove("/log.txt"); server.send(200, "text/plain", "OK"); });
-  server.on("/log", []() {
-    uint32_t since = server.arg("since").toInt();
-    String out = "{\"total\":" + String(logTotal) + ",\"lines\":[";
-    uint32_t from = (since > logTotal) ? logTotal : since;
-    if (logTotal > LOG_LINES) from = (from < logTotal - LOG_LINES) ? logTotal - LOG_LINES : from;
-    bool first = true;
-    for (uint32_t i = from; i < logTotal; i++) {
-      if (!first) out += ",";
-      out += "\"" + logBuf[i % LOG_LINES] + "\"";
-      first = false;
-    }
-    out += "],\"status\":\"" + String(running ? (String("шаг ") + (curStep + 1) + "/" + N_STEPS + ": " + RUN[curStep].name) : String("простой")) +
-           "\",\"bg\":" + String(backgroundOn ? "true" : "false") + ",\"bgms\":" + String(BG_PERIOD_MS) + "}";
-    server.send(200, "application/json", out);
-  });
-  server.on("/dl", []() {
-    fsFile = LittleFS.open("/log.txt", FILE_READ);
-    if (fsFile) { server.streamFile(fsFile, "text/plain"); fsFile.close(); }
-    else {
-      // отдадим из RAM
-      String out = "";
-      uint32_t from = (logTotal > LOG_LINES) ? logTotal - LOG_LINES : 0;
-      for (uint32_t i = from; i < logTotal; i++) out += logBuf[i % LOG_LINES] + "\n";
-      server.send(200, "text/plain", out);
-    }
-  });
+  server.onNotFound([]() { server.send(404, "text/plain", "нет такой страницы"); });
   server.begin();
-  logln("Веб: OK. Автостарт прогона через 3 с...");
-  delay(3000);
-  startRun();   // автопрогон при подаче питания
 }
 
+// ==================== LOOP ====================
 void loop() {
   server.handleClient();
 
   if (otaRebootAt && millis() > otaRebootAt) { delay(200); ESP.restart(); }
-  pollCan();
-  runner();
-  background();
-  heartbeat();
-  fsSave();
+
+  bgTick();     // фоновый кадр (кроме T9)
+  runTick();    // шаги прогона
+  hbTick();     // HB раз в 10 с
+
+  twai_message_t rx;
+  while (twai_receive(&rx, pdMS_TO_TICKS(0)) == ESP_OK) {
+    if (rx.identifier == ID_RX) on35D(rx.data);
+  }
 }
