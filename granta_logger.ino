@@ -1,22 +1,15 @@
 /* ============================================================
-   Granta CAN probe v2.4
+   Granta CAN probe v2.4.2
    ESP32-S3 + SN65HVD230 (TX=GPIO16, RX=GPIO17), 500 kbit/s
    Точка доступа: CanGR, веб-интерфейс: http://192.168.4.1/
 
-   v2.4 (главное):
-   - логируется СОДЕРЖИМОЕ кадров: новый ID - строка целиком;
-     изменение байтов уже известного ID - строка "старое -> новое"
-     (троттлинг 300 мс на каждый ID, чтобы журнал не тонул в
-     счётчиках скорости/одометра, которые меняются постоянно)
-   - это и есть A/B-метод: прогон в покое = эталон, прогон тестов =
-     сравнение. Реакция ЭБУ на SET/подкоды ищется в строках "->"
-   - пины TX=16 / RX=17 (под фактическую разводку)
-   - чётность под кода - отдельное поле inv в шаге (инверсия только T8)
-   - форма OTA в единственном экземпляре (кнопка -> /upd)
-   - "Очистить" сбрасывает журнал И счётчики RX
-   - приём открыт наглухо; ошибки TX: первая подробно, далее раз в 3 с
-   - автостарта нет: прогон только кнопкой; "Стоп" мгновенный (millis)
-   - "Скачать лог" отдаёт granta_log.txt (attachment, utf-8)
+   v2.4.2 (отличия от v2.4.2):
+   - в журнал пишется ТОЛЬКО 35D: механика снапшотов и диффа
+     по всем ID удалена полностью - это она захламляла журнал.
+   - строка [35D] появляется только при изменении байта 4
+     (лампы) и расшифрована по DBC: зел, миг_ор, ор_КК, ор_ОС.
+   - счётчик уникальных ID остался в статус-строке, в журнал
+     он не пишется; сырьё по остальным кадрам не пишется вовсе.
    ============================================================ */
 
 #include <WiFi.h>
@@ -24,9 +17,13 @@
 #include <Update.h>
 #include <driver/twai.h>
 
-/* ---------- ПИНЫ (фактическая разводка) ---------- */
-static const int PIN_CAN_TX = 16;   /* передача  -> нога D трансивера */
-static const int PIN_CAN_RX = 17;   /* приём     <- нога R трансивера */
+/* ---------- ПИНЫ ---------- */
+static const int PIN_CAN_TX = 16;   // передача
+static const int PIN_CAN_RX = 17;   // приём
+
+/* ---------- WI-FI ---------- */
+static const char AP_SSID[] = "CanGR";
+static const char AP_PASS[] = "granta1234";
 
 /* ---------- ВРЕМЕНА ---------- */
 static const uint32_t CMD_GAP_MS    = 250;    // между повторами внутри шага
@@ -34,8 +31,7 @@ static const uint32_t STAGE_GAP_MS  = 5000;   // пауза между шага�
 static const uint32_t T9_SILENCE_MS = 10000;  // T9: чистая тишина
 static const uint32_t BG_PERIOD_MS  = 100;    // период фона 4A2
 static const uint32_t TX_ERR_EVERY  = 3000;   // троттлинг ошибок передачи
-static const uint32_t RX_LOG_EVERY  = 1000;   // строка RX-счётчика раз в секунду
-static const uint32_t CHG_THROTTLE_MS = 300;  // не чаще одной строки изменений на ID
+static const uint32_t RX_LOG_EVERY  = 1000;   // строка RX-счётчика (только простой)
 
 /* ---------- ПАРТИЦИИ / OTA ----------
    Схема: "8M with spiffs (3MB APP/1.5MB SPIFFS)" - совпадает с CI,
@@ -43,7 +39,6 @@ static const uint32_t CHG_THROTTLE_MS = 300;  // не чаще одной стр
 
 /* ============================================================
    СТРУКТУРА ШАГА - объявлена ДО всех функций.
-   inv: 1 = инверсная чётность под кода (только шаги T8)
    ============================================================ */
 struct Step {
   const char* name;   // "T0a"
@@ -52,25 +47,27 @@ struct Step {
   int16_t  b2;        // байт 2: подкод; -1 = оставить 0x84 (фон)
   uint8_t  b4;        // байт 4: лампы (0x40 круиз / 0x80 ограничитель)
   uint8_t  repeats;   // повторов внутри шага (0 = шаг-тишина, T9)
-  uint8_t  inv;       // 1 = инверсная чётность байта 2
+  uint8_t  inv;       // 1 = инверсная чётность подкода (T8)
 };
 
 /* Явные прототипы - чтобы Arduino-препроцессор ничего не выдумывал */
-static uint8_t byte2For(const Step& s);
-static void    sendStep(const Step& s);
+static uint8_t byte2For(const Step& s, uint8_t rep);
+static void    sendStep(const Step& s, uint8_t rep);
 static void    addLog(const String& line);
 static void    nextStep();
 static void    progonTick();
 static void    txTick();
 static void    rxTick();
 static String  logText();
-static int     seenFind(uint32_t id);
-static String  dataStr(const uint8_t* d, uint8_t dlc);
+static String  hex8(uint32_t v);
+static String  hex2(uint8_t v);
+static int     findSeen(uint32_t id);
+static String  flags35D(uint8_t b4);
 
 /* ---------- ТАБЛИЦА ТЕСТОВ: 39 шагов ---------- */
-/* Байт 2: старшие 7 бит - значение, младший бит - чётность (XOR)
-   старших битов; inv=1 инвертирует чётность. SET-команды байта 0:
-   0x40 / 0x10 / 0x45 - как в референсе. */
+/* Байт 2: старшие 7 бит - значение из TBL, младший бит - чётность
+   (XOR) старших битов - считается в byte2For(). SET-команды байта 0:
+   0x40 / 0x10 / 0x45 - как в референсе.                            */
 static const Step STEPS[] = {
   /* --- T0: лампы от байта 4 --- */
   {"T0a", "60=40 сам: лампа круиза?",          0x00,  -1, 0x40, 3, 0},
@@ -81,50 +78,50 @@ static const Step STEPS[] = {
   {"T2",  "SET 10: следующий подкод",          0x10,  -1, 0x00, 3, 0},
   {"T3",  "SET 45: фиксация подкода",          0x45,  -1, 0x00, 3, 0},
   {"T4",  "сброс после SET",                   0x00,  -1, 0x00, 3, 0},
-  /* --- T5a..l: 12 под кодов TBL, чётность прямая --- */
-  {"T5a", "TBL под код 01",                    0x00, 0x01, 0x00, 2, 0},
-  {"T5b", "TBL под код 02",                    0x00, 0x02, 0x00, 2, 0},
-  {"T5c", "TBL под код 03",                    0x00, 0x03, 0x00, 2, 0},
-  {"T5d", "TBL под код 04",                    0x00, 0x04, 0x00, 2, 0},
-  {"T5e", "TBL под код 05",                    0x00, 0x05, 0x00, 2, 0},
-  {"T5f", "TBL под код 06",                    0x00, 0x06, 0x00, 2, 0},
-  {"T5g", "TBL под код 07",                    0x00, 0x07, 0x00, 2, 0},
-  {"T5h", "TBL под код 08",                    0x00, 0x08, 0x00, 2, 0},
-  {"T5i", "TBL под код 09",                    0x00, 0x09, 0x00, 2, 0},
-  {"T5j", "TBL под код 0A",                    0x00, 0x0A, 0x00, 2, 0},
-  {"T5k", "TBL под код 0B",                    0x00, 0x0B, 0x00, 2, 0},
-  {"T5l", "TBL под код 0C",                    0x00, 0x0C, 0x00, 2, 0},
-  /* --- T6: под код + лампы --- */
+  /* --- T5a..l: 12 подкод TBL, чётность - прямая --- */
+  {"T5a", "TBL подкод 01",                     0x00, 0x01, 0x00, 2, 0},
+  {"T5b", "TBL подкод 02",                     0x00, 0x02, 0x00, 2, 0},
+  {"T5c", "TBL подкод 03",                     0x00, 0x03, 0x00, 2, 0},
+  {"T5d", "TBL подкод 04",                     0x00, 0x04, 0x00, 2, 0},
+  {"T5e", "TBL подкод 05",                     0x00, 0x05, 0x00, 2, 0},
+  {"T5f", "TBL подкод 06",                     0x00, 0x06, 0x00, 2, 0},
+  {"T5g", "TBL подкод 07",                     0x00, 0x07, 0x00, 2, 0},
+  {"T5h", "TBL подкод 08",                     0x00, 0x08, 0x00, 2, 0},
+  {"T5i", "TBL подкод 09",                     0x00, 0x09, 0x00, 2, 0},
+  {"T5j", "TBL подкод 0A",                     0x00, 0x0A, 0x00, 2, 0},
+  {"T5k", "TBL подкод 0B",                     0x00, 0x0B, 0x00, 2, 0},
+  {"T5l", "TBL подкод 0C",                     0x00, 0x0C, 0x00, 2, 0},
+  /* --- T6: подкод + лампы --- */
   {"T6a", "TBL 0D + лампа круиза",             0x00, 0x0D, 0x40, 3, 0},
   {"T6b", "TBL 0E + лампа ограничителя",       0x00, 0x0E, 0x80, 3, 0},
-  /* --- T7: SET + под код --- */
-  {"T7a", "SET 40 + под код 01",               0x40, 0x01, 0x00, 3, 0},
-  {"T7b", "SET 10 + под код 02",               0x10, 0x02, 0x00, 3, 0},
-  {"T7c", "SET 45 + под код 03",               0x45, 0x03, 0x00, 3, 0},
-  {"T7d", "SET 40 + под код 04",               0x40, 0x04, 0x00, 3, 0},
-  /* --- T8a..l: 12 под кодов TBL, чётность инверсная --- */
-  {"T8a", "TBL под код 01, инв. чётность",     0x00, 0x01, 0x00, 2, 1},
-  {"T8b", "TBL под код 02, инв. чётность",     0x00, 0x02, 0x00, 2, 1},
-  {"T8c", "TBL под код 03, инв. чётность",     0x00, 0x03, 0x00, 2, 1},
-  {"T8d", "TBL под код 04, инв. чётность",     0x00, 0x04, 0x00, 2, 1},
-  {"T8e", "TBL под код 05, инв. чётность",     0x00, 0x05, 0x00, 2, 1},
-  {"T8f", "TBL под код 06, инв. чётность",     0x00, 0x06, 0x00, 2, 1},
-  {"T8g", "TBL под код 07, инв. чётность",     0x00, 0x07, 0x00, 2, 1},
-  {"T8h", "TBL под код 08, инв. чётность",     0x00, 0x08, 0x00, 2, 1},
-  {"T8i", "TBL под код 09, инв. чётность",     0x00, 0x09, 0x00, 2, 1},
-  {"T8j", "TBL под код 0A, инв. чётность",     0x00, 0x0A, 0x00, 2, 1},
-  {"T8k", "TBL под код 0B, инв. чётность",     0x00, 0x0B, 0x00, 2, 1},
-  {"T8l", "TBL под код 0C, инв. чётность",     0x00, 0x0C, 0x00, 2, 1},
+  /* --- T7: SET + подкод --- */
+  {"T7a", "SET 40 + подкод 01",                0x40, 0x01, 0x00, 3, 0},
+  {"T7b", "SET 10 + подкод 02",                0x10, 0x02, 0x00, 3, 0},
+  {"T7c", "SET 45 + подкод 03",                0x45, 0x03, 0x00, 3, 0},
+  {"T7d", "SET 40 + подкод 04",                0x40, 0x04, 0x00, 3, 0},
+  /* --- T8a..l: 12 подкод TBL, чётность - инверсная --- */
+  {"T8a", "TBL подкод 01, инв. чётность",      0x00, 0x01, 0x00, 2, 1},
+  {"T8b", "TBL подкод 02, инв. чётность",      0x00, 0x02, 0x00, 2, 1},
+  {"T8c", "TBL подкод 03, инв. чётность",      0x00, 0x03, 0x00, 2, 1},
+  {"T8d", "TBL подкод 04, инв. чётность",      0x00, 0x04, 0x00, 2, 1},
+  {"T8e", "TBL подкод 05, инв. чётность",      0x00, 0x05, 0x00, 2, 1},
+  {"T8f", "TBL подкод 06, инв. чётность",      0x00, 0x06, 0x00, 2, 1},
+  {"T8g", "TBL подкод 07, инв. чётность",      0x00, 0x07, 0x00, 2, 1},
+  {"T8h", "TBL подкод 08, инв. чётность",      0x00, 0x08, 0x00, 2, 1},
+  {"T8i", "TBL подкод 09, инв. чётность",      0x00, 0x09, 0x00, 2, 1},
+  {"T8j", "TBL подкод 0A, инв. чётность",      0x00, 0x0A, 0x00, 2, 1},
+  {"T8k", "TBL подкод 0B, инв. чётность",      0x00, 0x0B, 0x00, 2, 1},
+  {"T8l", "TBL подкод 0C, инв. чётность",      0x00, 0x0C, 0x00, 2, 1},
   /* --- T9: тишина --- */
-  {"T9",  "тишина 10 с: проверка тайм-аута",   0x00,  -1, 0x00, 0, 0},
+  {"T9",  "тишина 10 с: проверка тайм-аута",  0x00,  -1, 0x00, 0, 0},
   /* --- T10: HB 04=EF --- */
   {"T10", "HB: 04=EF (зел. мигание CC / оранж SL)", 0x00, -1, 0xEF, 3, 0},
 };
 static const uint8_t STEP_COUNT = sizeof(STEPS) / sizeof(STEPS[0]);
 
-/* ---------- СОСТОЯНИЕ ---------- */
+/* ---------- СОСТОяНИЕ ---------- */
 static WebServer server(80);
-static String    logBuf;                 // весь журнал
+static String    logBuf;                 // журнал
 static uint32_t  logLines = 0;
 static const size_t LOG_MAX = 48000;     // усечение сверху
 
@@ -138,41 +135,64 @@ static int       curRep  = 0;
 static uint32_t  phaseStart = 0;
 static bool      inSilence = false;
 
-/* RX-диагностика + содержимое кадров (A/B) */
-static const uint8_t  MAX_IDS = 60;
+/* RX-диагностика: таблица ID + последние данные */
 static uint32_t  rxTotal = 0;
 static uint32_t  rxLast  = 0;
 static uint32_t  lastRxId = 0xFFFFFFFF;
 static bool      seen35D = false;
-static uint32_t  seenIds[MAX_IDS];
-static uint8_t   lastDlc[MAX_IDS];
-static uint8_t   lastData[MAX_IDS][8];
-static uint32_t  lastChangeMs[MAX_IDS];
+
+static uint32_t  seenIds[60];
 static uint8_t   seenCnt = 0;
+
+/* байт 4 кадра 35D - лампы */
+static uint8_t   last35Db4 = 0xFF;
 
 /* троттлинг ошибок TX */
 static bool     txErrAnnounced = false;
 static uint32_t txErrLast = 0;
 
-/* ---------- БАЙТ 2: ПОД КОД + ЧЁТНОСТЬ ---------- */
-static uint8_t byte2For(const Step& s) {
+/* ---------- ХЕЛПЕРЫ HEX ---------- */
+static String hex8(uint32_t v) {
+  String s = String(v, HEX);
+  while (s.length() < 3) s = "0" + s;
+  s.toUpperCase();
+  return s;
+}
+
+static String hex2(uint8_t v) {
+  String s = String(v, HEX);
+  if (s.length() < 2) s = "0" + s;
+  s.toUpperCase();
+  return s;
+}
+
+/* ---------- ПОИСК В ТАБЛИЦАХ ---------- */
+static int findSeen(uint32_t id) {
+  for (uint8_t i = 0; i < seenCnt; i++)
+    if (seenIds[i] == id) return i;
+  return -1;
+}
+
+/* ---------- БАЙТ 2: ПОДКОД + ЧЁТНОСТЬ ---------- */
+static uint8_t byte2For(const Step& s, uint8_t rep) {
   if (s.b2 < 0) return 0x84;             // фон
   uint8_t v = (uint8_t)s.b2;
   uint8_t hi = (uint8_t)(v & 0xFE);
   uint8_t t = hi; uint8_t par = 0;
   while (t) { par ^= (t & 1); t >>= 1; } // XOR по чётности старших бит
-  if (s.inv) par ^= 1;                   // T8-шаги: инверсная чётность
+  if (s.inv) par ^= 1;                   // инверсная чётность - только T8
+  (void)rep;
   return hi | par;
 }
 
 /* ---------- ОТПРАВКА КАДРА ШАГА ---------- */
-static void sendStep(const Step& s) {
+static void sendStep(const Step& s, uint8_t rep) {
   twai_message_t m;
   m.identifier = 0x4A2;
   m.extd = 0; m.rtr = 0; m.data_length_code = 8;
   m.data[0] = s.b0;
   m.data[1] = 0x20;
-  m.data[2] = byte2For(s);
+  m.data[2] = byte2For(s, rep);
   m.data[3] = 0x84;
   m.data[4] = s.b4;
   m.data[5] = 0; m.data[6] = 0; m.data[7] = 0;
@@ -180,6 +200,8 @@ static void sendStep(const Step& s) {
 }
 
 /* ---------- ФОН ---------- */
+static void setBgInternal(bool on) { bgOn = on; }
+
 static void txTick() {
   if (!bgOn) return;
   if (millis() - bgLast < BG_PERIOD_MS) return;
@@ -202,24 +224,19 @@ static void txTick() {
   }
 }
 
-/* ---------- ПРИЁМ: фильтр открыт, считаем всё, пишем содержимое ---------- */
-static int seenFind(uint32_t id) {
-  for (uint8_t i = 0; i < seenCnt; i++)
-    if (seenIds[i] == id) return i;
-  return -1;
+/* ---------- БАЙТ 4 КАДРА 35D ПО DBC ----------
+   бит 32 -> 0x80: зелёная лампа
+   бит 33 -> 0x40: мигание оранжевой
+   бит 38 -> 0x02: оранжевая круиза
+   бит 39 -> 0x01: оранжевая ограничителя */
+static String flags35D(uint8_t b4) {
+  return " зел=" + String((b4 & 0x80) ? 1 : 0) +
+         " миг_ор=" + String((b4 & 0x40) ? 1 : 0) +
+         " ор_КК=" + String((b4 & 0x02) ? 1 : 0) +
+         " ор_ОС=" + String((b4 & 0x01) ? 1 : 0);
 }
 
-static String dataStr(const uint8_t* d, uint8_t dlc) {
-  String s;
-  for (uint8_t i = 0; i < dlc && i < 8; i++) {
-    if (d[i] < 0x10) s += "0";
-    s += String(d[i], HEX);
-    if (i + 1 < dlc && i + 1 < 8) s += " ";
-  }
-  s.toUpperCase();
-  return s;
-}
-
+/* ---------- ПРИЁМ: фильтр открыт, считается всё, в журнал - только 35D ---------- */
 static void rxTick() {
   twai_message_t m;
   while (twai_receive(&m, 0) == ESP_OK) {
@@ -227,40 +244,28 @@ static void rxTick() {
     lastRxId = m.identifier;
     if (m.identifier == 0x35D) seen35D = true;
 
-    int idx = seenFind(m.identifier);
-    if (idx < 0) {
-      /* новый ID: пишем целиком, запоминаем */
-      uint8_t slot = (seenCnt < MAX_IDS) ? seenCnt : (MAX_IDS - 1);
-      if (seenCnt < MAX_IDS) seenCnt++;
-      seenIds[slot] = m.identifier;
-      lastDlc[slot] = m.data_length_code;
-      for (uint8_t i = 0; i < 8; i++)
-        lastData[slot][i] = (i < m.data_length_code) ? m.data[i] : 0;
-      lastChangeMs[slot] = millis();
-      addLog("[RX] новый ID 0x" + String(m.identifier, HEX) +
-             " DLC=" + String(m.data_length_code) +
-             ": " + dataStr(m.data, m.data_length_code));
-    } else if (m.data_length_code <= 8) {
-      bool changed = (m.data_length_code != lastDlc[idx]);
-      for (uint8_t i = 0; i < m.data_length_code && !changed; i++)
-        if (m.data[i] != lastData[idx][i]) changed = true;
-      if (changed && millis() - lastChangeMs[idx] >= CHG_THROTTLE_MS) {
-        lastChangeMs[idx] = millis();
-        addLog("[RX] 0x" + String(m.identifier, HEX) + ": " +
-               dataStr(lastData[idx], lastDlc[idx]) + " -> " +
-               dataStr(m.data, m.data_length_code));
-        lastDlc[idx] = m.data_length_code;
-        for (uint8_t i = 0; i < m.data_length_code; i++)
-          lastData[idx][i] = m.data[i];
+    /* единственный уникальный ID - считаем молча, в журнал не пишем */
+    if (findSeen(m.identifier) < 0 && seenCnt < 60)
+      seenIds[seenCnt++] = m.identifier;
+
+    /* ЕДИНСТВЕННАЯ логируемая цель - 35D, байт 4 (лампы по DBC) */
+    if (m.identifier == 0x35D && m.data_length_code >= 5) {
+      uint8_t b4 = m.data[4];
+      if (b4 != last35Db4) {
+        if (last35Db4 == 0xFF)
+          addLog("[35D] б4=0x" + hex2(b4) + flags35D(b4) + " (первый приём)");
+        else
+          addLog("[35D] б4: 0x" + hex2(last35Db4) + " -> 0x" + hex2(b4) + flags35D(b4));
+        last35Db4 = b4;
       }
     }
   }
-  if (rxTotal > 0 && millis() - rxLast >= RX_LOG_EVERY) {
+  /* секундная строка - только в простое, чтобы не месить прогон */
+  if (progState == PR_IDLE && rxTotal > 0 && millis() - rxLast >= RX_LOG_EVERY) {
     rxLast = millis();
     addLog("[RX] всего " + String(rxTotal) +
-           ", посл. ID 0x" + String(lastRxId, HEX) +
-           ", 35D " + (seen35D ? "есть" : "нет") +
-           ", уник. ID: " + String(seenCnt));
+           ", посл. ID 0x" + hex8(lastRxId) +
+           ", 35D " + (seen35D ? "есть" : "нет"));
   }
 }
 
@@ -277,7 +282,7 @@ static void addLog(const String& line) {
 }
 
 static String logText() {
-  return "=== Granta CAN probe v2.4, журнал ===\n" + logBuf + "\n=== КОНЕЦ ===\n";
+  return "=== Granta CAN probe v2.4.2, журнал ===\n" + logBuf + "\n=== КОНЕЦ ===\n";
 }
 
 /* ---------- МАШИНА СОСТОЯНИЙ ПРОГОНА ---------- */
@@ -285,6 +290,7 @@ static void nextStep() {
   curStep++; curRep = 0;
   if (curStep >= STEP_COUNT) {
     progState = PR_IDLE;
+    setBgInternal(true);
     addLog("=== ПРОГОН ЗАВЕРШЁН ===");
   }
 }
@@ -296,13 +302,13 @@ static void progonTick() {
   if (s.repeats == 0) {                  /* T9: тишина */
     if (!inSilence) {
       inSilence = true;
-      bgOn = false;
+      setBgInternal(false);
       addLog("--- " + String(s.name) + ": " + s.desc + " (фон глушится) ---");
       phaseStart = millis();
     }
     if (millis() - phaseStart >= T9_SILENCE_MS) {
       inSilence = false;
-      bgOn = true;
+      setBgInternal(true);
       addLog("--- T9: конец тишины ---");
       nextStep();
     }
@@ -311,11 +317,11 @@ static void progonTick() {
 
   if (curRep == 0) {
     addLog("--- " + String(s.name) + ": " + s.desc + " ---");
-    sendStep(s);
+    sendStep(s, curRep);
     curRep = 1;
     phaseStart = millis();
   } else if (curRep < s.repeats && millis() - phaseStart >= CMD_GAP_MS) {
-    sendStep(s);
+    sendStep(s, curRep);
     curRep++;
     phaseStart = millis();
   } else if (curRep >= s.repeats && millis() - phaseStart >= STAGE_GAP_MS) {
@@ -324,20 +330,19 @@ static void progonTick() {
 }
 
 /* ---------- СТРАНИЦЫ ---------- */
-/* PAGE_TOP/PAGE_UPD - const char[]: склейка через String() один раз
-   в setup(), результат в PAGE_MAIN (operator+ на литералах запрещён). */
 static const char PAGE_TOP[] PROGMEM = R"rawliteral(
 <!DOCTYPE html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Granta CAN probe v2.4</title>
+<title>Granta CAN probe v2.4.2</title>
 <style>
 body{background:#111;color:#0c0;font-family:monospace;margin:12px}
 h1{font-size:20px}
 .b{display:inline-block;background:#eee;color:#000;border:none;border-radius:8px;
 padding:14px 16px;margin:4px;font-size:17px}
 pre{background:#000;border:1px solid #333;padding:8px;height:46vh;overflow:auto;white-space:pre-wrap}
+.gray{color:#888}
 </style></head><body>
-<h1>Granta CAN probe <span style="color:#3f3">v2.4</span></h1>
+<h1>Granta CAN probe <span style="color:#3f3">v2.4.2</span></h1>
 <button class="b" onclick="fetch('/run')">Прогнать все тесты</button>
 <button class="b" onclick="fetch('/stop')">Стоп</button>
 <button class="b" onclick="fetch('/bg')">Фон вкл/выкл</button><br>
@@ -353,6 +358,7 @@ setInterval(async()=>{try{
 }catch(e){}},1000);
 fetch('/api').then(r=>r.text());
 </script>
+</body></html>
 )rawliteral";
 
 static const char PAGE_UPD[] PROGMEM = R"rawliteral(
@@ -368,10 +374,9 @@ document.getElementById('f').addEventListener('submit',async(e)=>{
  document.getElementById('p').textContent=await r.text();
 });
 </script>
-</body></html>
 )rawliteral";
 
-static String PAGE_MAIN;                 // собирается в setup()
+static String PAGE_MAIN;                 /* только верх, без формы OTA */
 
 /* ---------- HTTP-ОБРАБОТЧИКИ ---------- */
 static void httpRoot()   { server.send(200, "text/html; charset=utf-8", PAGE_MAIN); }
@@ -386,7 +391,7 @@ static void httpApi() {
                 : "простой — тесты запускаются кнопкой") + "<br>" +
               "35D " + (seen35D ? "есть" : "нет") +
               " | RX всего: " + String(rxTotal) +
-              " | уник. ID: " + String(seenCnt) + "/" + String(MAX_IDS);
+              " | ID в таблице: " + String(seenCnt);
   String esc = logBuf;
   esc.replace("\\", "\\\\");
   esc.replace("\"", "\\\"");
@@ -396,27 +401,32 @@ static void httpApi() {
   server.send(200, "application/json; charset=utf-8", j);
 }
 
-static void httpRun()   { progState = PR_RUN; curStep = 0; curRep = 0;
-                          addLog("=== ПРОГОН ЗАПУЩЕН (39 шагов) ===");
-                          server.send(200, "text/plain; charset=utf-8", "ok"); }
+static void httpRun()   {
+  progState = PR_RUN; curStep = 0; curRep = 0; inSilence = false;
+  addLog("=== ПРОГОН ЗАПУЩЕН (" + String(STEP_COUNT) + " шагов) ===");
+  server.send(200, "text/plain; charset=utf-8", "ok");
+}
 
 static void httpStop()  { if (progState == PR_RUN) {
                             progState = PR_IDLE; inSilence = false;
-                            bgOn = true;
+                            setBgInternal(true);
                             addLog("=== ПРОГОН ОСТАНОВЛЕН (Стоп) ===");
                           }
                           server.send(200, "text/plain; charset=utf-8", "ok"); }
 
-static void httpBg()    { bgOn = !bgOn;
+static void httpBg()    { setBgInternal(!bgOn);
                           addLog(String("[ФОН] ") + (bgOn ? "вкл" : "выкл"));
                           server.send(200, "text/plain; charset=utf-8",
                                       bgOn ? "вкл" : "выкл"); }
 
-static void httpClear() { logBuf = ""; logLines = 0;
-                          rxTotal = 0; rxLast = 0; lastRxId = 0xFFFFFFFF;
-                          seen35D = false; seenCnt = 0;
-                          addLog("[ЖУРНАЛ] очищен (счётчики RX сброшены)");
-                          server.send(200, "text/plain; charset=utf-8", "ok"); }
+static void httpClear() {
+  logBuf = ""; logLines = 0;
+  rxTotal = 0; rxLast = millis();
+  seenCnt = 0; seen35D = false; lastRxId = 0xFFFFFFFF;
+  last35Db4 = 0xFF;
+  addLog("[ЖУРНАЛ] очищен, счётчики RX и таблица ID сброшены");
+  server.send(200, "text/plain; charset=utf-8", "ok");
+}
 
 static void httpDl() {
   server.sendHeader("Content-Disposition",
@@ -425,7 +435,7 @@ static void httpDl() {
 }
 
 static void httpUpdPage() { server.send(200, "text/html; charset=utf-8",
-                                        String(PAGE_TOP) + PAGE_UPD); }
+                                        PAGE_MAIN + String(PAGE_UPD)); }
 
 static void httpUpdPost() {
   server.sendHeader("Connection", "close");
@@ -458,7 +468,8 @@ static void httpUpdUpload() {
 void setup() {
   Serial.begin(115200);
   delay(300);
-  addLog("=== granta_can_probe v2.4, старт. TX=16, RX=17 ===");
+  addLog("=== granta_can_probe v2.4.2, старт ===");
+  addLog("разводка: TX=GPIO16, RX=GPIO17");
 
   /* TWAI: TX=16, RX=17, 500 kbit/s, фильтр ОТКРЫТ */
   twai_general_config_t g = TWAI_GENERAL_CONFIG_DEFAULT(
@@ -477,10 +488,10 @@ void setup() {
 
   /* Точка доступа */
   WiFi.mode(WIFI_AP);
-  WiFi.softAP("CanGR", "granta1234");
+  WiFi.softAP(AP_SSID, AP_PASS);
   addLog("AP: CanGR, веб на http://192.168.4.1/");
 
-  PAGE_MAIN = String(PAGE_TOP) + PAGE_UPD;   /* склейка один раз */
+  PAGE_MAIN = String(PAGE_TOP);   /* склейка один раз, форма OTA - отдельная страница */
 
   server.on("/",         HTTP_GET,  httpRoot);
   server.on("/api",      HTTP_GET,  httpApi);
@@ -493,7 +504,7 @@ void setup() {
   server.on("/upd",      HTTP_POST, httpUpdPost, httpUpdUpload);
   server.onNotFound([](){ server.send(404, "text/plain", "нет такого"); });
   server.begin();
-  addLog("Веб: OK. Логируется содержимое кадров. Автостарта нет");
+  addLog("Веб: OK. Автостарта нет - прогон по кнопке");
 }
 
 /* ---------- LOOP ---------- */
