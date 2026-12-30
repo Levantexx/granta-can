@@ -1,12 +1,12 @@
 // ============================================================
-//  Granta CAN Probe v2.4.12
+//  Granta CAN Probe v2.4.13
 //  ESP32-S3 + CAN-трансивер (TWAI), 500 kbit
 //
 //  Пины: PIN_TX 4, PIN_RX 5 — если разводка другая, поправь тут
 //  OTA: без пароля (по воздуху заливается свободно)
 //  Wi-Fi: открытая сеть GrantaCAN-Probe, адрес 192.168.4.1
 //
-//  Новое в 2.4.12:
+//  Новое в 2.4.13:
 //   - журнал пишет ВСЕ 8 байтов 35D (раньше был только b4)
 //   - импульсы кнопок: RES+ 0x61, CANCEL 0x62, ?1 0x64, ?2 0x68
 //   - шифр 4A2: b7 = T[b1&3] ^ (b0 != 0 ? 0x40 : 0), T = 84 C8 1C 50
@@ -39,7 +39,7 @@ uint32_t last35d  = 0;
 bool     logAllIDs = false;
 
 // ---------- журнал ----------
-const int JMAX = 450;
+const int JMAX = 2500;
 char journal[JMAX][56];
 int  jHead = 0, jCount = 0;
 uint32_t bootMs = 0;
@@ -154,13 +154,13 @@ String page() {
 
   String s = "<!DOCTYPE html><html><head><meta charset='utf-8'>";
   s += "<meta name='viewport' content='width=device-width,initial-scale=1'>";
-  s += "<title>Granta CAN Probe v2.4.12</title><style>";
+  s += "<title>Granta CAN Probe v2.4.13</title><style>";
   s += "body{font-family:sans-serif;margin:10px}";
   s += ".st{background:#eee;padding:10px;border-radius:6px;font-size:1.1em}";
   s += ".b{display:inline-block;padding:10px 12px;margin:3px;border:1px solid #999;border-radius:6px;background:#f7f7f7;color:#000;text-decoration:none}";
   s += "pre{background:#000;color:#0f0;padding:8px;overflow:auto;max-height:45vh;font-size:0.85em}";
   s += "</style></head><body>";
-  s += "<h2>Granta CAN Probe v2.4.12</h2>";
+  s += "<h2>Granta CAN Probe v2.4.13</h2>";
   s += "<div class='st'>TX=4 RX=5, 500 kbit | Режим: " + modeName;
   s += " | RX: " + String(rxCount);
   if (rxCount > 0) {
@@ -288,7 +288,7 @@ void setup() {
   server.begin();
   ArduinoOTA.setHostname("granta-probe");
   ArduinoOTA.begin();
-  jlog("Granta CAN Probe v2.4.12 старт");
+  jlog("Granta CAN Probe v2.4.13 старт");
   jlog("TWAI ok: TX=%d RX=%d, 500 kbit", PIN_TX, PIN_RX);
   jlog("Wi-Fi: %s, http://192.168.4.1", AP_SSID);
 }
