@@ -1,14 +1,18 @@
 // ============================================================
-//  Granta CAN Probe v2.4.13
+//  Granta CAN Probe v2.4.15
 //  ESP32-S3 + CAN-трансивер (TWAI), 500 kbit
 //
-//  Пины: PIN_TX 4, PIN_RX 5 — если разводка другая, поправь тут
+//  Пины: PIN_TX 16, PIN_RX 17 — если разводка другая, поправь тут
 //  OTA: без пароля (по воздуху заливается свободно)
 //  Wi-Fi: открытая сеть GrantaCAN-Probe, адрес 192.168.4.1
 //
-//  Новое в 2.4.13:
-//   - журнал пишет ВСЕ 8 байтов 35D (раньше был только b4)
-//   - импульсы кнопок: RES+ 0x61, CANCEL 0x62, ?1 0x64, ?2 0x68
+//  Новое в 2.4.15 (индикация):
+//   - onboard RGB LED (GPIO48): цвет = текущий режим,
+//     быстрое мигание красным = идёт импульс кнопки
+//   - на странице: панель "35D живьём" — 8 байтов, изменённые
+//     с прошлого кадра подсвечены жёлтым
+//   - в журнал пишутся строки [Δ]: что именно поменялось в 35D
+//   - журнал: все 8 байтов 35D, импульсы 0x61/0x62/0x64/0x68
 //   - шифр 4A2: b7 = T[b1&3] ^ (b0 != 0 ? 0x40 : 0), T = 84 C8 1C 50
 // ============================================================
 
@@ -20,8 +24,15 @@
 #define PIN_TX 16
 #define PIN_RX 17
 
-const char* AP_SSID = "GrantaCAN-Probe";
-const char* AP_PASS = "";
+// ---------- индикация ----------
+// На большинстве плат ESP32-S3 (DevKitC-1 и клоны) onboard RGB = GPIO48.
+// Если у твоей платы светодиод на другом пине — поправь LED_PIN.
+// Если светодиода нет вообще — поставь HAS_LED 0, всё остальное продолжит работать.
+#define HAS_LED 1
+#define LED_PIN 48
+
+const char* AP_SSID = "CanGR";
+const char* AP_PASS = "granta2026";
 
 WebServer server(80);
 
@@ -62,6 +73,35 @@ void jlog(const char* fmt, ...) {
   if (jCount < JMAX) jCount++;
 }
 
+// ---------- 35D: хранение и дифф ----------
+uint8_t frame35d[8]     = {0, 0, 0, 0, 0, 0, 0, 0}; // предыдущий кадр
+uint8_t frame35dPrev[8] = {0, 0, 0, 0, 0, 0, 0, 0}; // кадр до предыдущего
+bool    have35d  = false;
+bool    diff35d[8] = {false, false, false, false, false, false, false, false};
+uint32_t lastDeltaLog = 0;
+
+void log35dDelta(const uint8_t* cur) {
+  // какие байты изменились относительно предыдущего кадра
+  uint8_t nch = 0;
+  for (int i = 0; i < 8; i++) {
+    diff35d[i] = (cur[i] != frame35d[i]);
+    if (diff35d[i]) nch++;
+  }
+  if (nch == 0) return;
+  // не заливаем журнал: дифф не чаще раза в 300 мс
+  if (millis() - lastDeltaLog < 300) return;
+  lastDeltaLog = millis();
+  char body[44] = "";
+  for (int i = 0; i < 8; i++) {
+    if (!diff35d[i]) continue;
+    char part[16];
+    snprintf(part, sizeof(part), "b%d %02X>%02X ", i, frame35d[i], cur[i]);
+    if (strlen(body) + strlen(part) >= sizeof(body)) break;
+    strcat(body, part);
+  }
+  jlog("[RX 35D d] %s", body);
+}
+
 // ---------- CAN: передача ----------
 void send4A2(uint8_t b0) {
   twai_message_t m;
@@ -98,7 +138,7 @@ const Step STEPS[] = {
   {"T8 импульс CANCEL 0x62", 0x62, true,   500},
   {"T9 пауза 2 c",           0x00, false, 2000},
   {"T10 импульс ?1 0x64",    0x64, true,   500},
-  {"T11 пауза 2 c",          0x00, false, 2000},
+  {"T11 пауза 2 c",           0x00, false, 2000},
   {"T12 импульс ?2 0x68",    0x68, true,   500},
 };
 const int NSTEPS = sizeof(STEPS) / sizeof(STEPS[0]);
@@ -144,6 +184,26 @@ void runnerTick() {
   stepStart = millis();
 }
 
+// ---------- LED ----------
+void ledTick() {
+#if HAS_LED
+  static uint32_t last = 0;
+  if (millis() - last < 50) return;
+  last = millis();
+  if (impulseOn) {
+    // быстрое мигание красным: импульс летит в шину
+    bool on = (millis() / 100) % 2;
+    neopixelWrite((gpio_num_t)LED_PIN, on ? 60 : 0, 0, 0);
+  } else if (modeB0 == 0x40) {
+    neopixelWrite((gpio_num_t)LED_PIN, 40, 18, 0);   // оранжевый: ограничитель
+  } else if (modeB0 == 0x80) {
+    neopixelWrite((gpio_num_t)LED_PIN, 0, 0, 40);    // синий: круиз
+  } else {
+    neopixelWrite((gpio_num_t)LED_PIN, 0, 25, 0);    // тускло-зелёный: база
+  }
+#endif
+}
+
 // ---------- веб-страница ----------
 String page() {
   String modeName;
@@ -154,20 +214,38 @@ String page() {
 
   String s = "<!DOCTYPE html><html><head><meta charset='utf-8'>";
   s += "<meta name='viewport' content='width=device-width,initial-scale=1'>";
-  s += "<title>Granta CAN Probe v2.4.13</title><style>";
+  s += "<title>Granta CAN Probe v2.4.15</title><style>";
   s += "body{font-family:sans-serif;margin:10px}";
   s += ".st{background:#eee;padding:10px;border-radius:6px;font-size:1.1em}";
   s += ".b{display:inline-block;padding:10px 12px;margin:3px;border:1px solid #999;border-radius:6px;background:#f7f7f7;color:#000;text-decoration:none}";
+  s += ".hl{background:#ff0;color:#000;font-weight:bold}";
+  s += ".live{background:#111;color:#fff;padding:10px;border-radius:6px;font-family:monospace;font-size:1.3em;letter-spacing:2px;margin:8px 0}";
+  s += ".lg{font-size:0.85em;color:#444}";
   s += "pre{background:#000;color:#0f0;padding:8px;overflow:auto;max-height:45vh;font-size:0.85em}";
   s += "</style></head><body>";
-  s += "<h2>Granta CAN Probe v2.4.13</h2>";
-  s += "<div class='st'>TX=4 RX=5, 500 kbit | Режим: " + modeName;
+  s += "<h2>Granta CAN Probe v2.4.15</h2>";
+  s += "<div class='st'>TX=" + String(PIN_TX) + " RX=" + String(PIN_RX) + ", 500 kbit | Режим: " + modeName;
   s += " | RX: " + String(rxCount);
   if (rxCount > 0) {
     s += " | 35D: " + String((millis() - last35d) / 1000) + " c назад";
   }
   if (stepIdx >= 0) s += " | ТЕСТ ИДЁТ";
   s += "</div>";
+
+  // панель 35D живьём: изменённые байты подсвечены
+  s += "<div class='live'>35D:";
+  if (have35d) {
+    for (int i = 0; i < 8; i++) {
+      char hx[4];
+      snprintf(hx, sizeof(hx), "%02X", frame35d[i]);
+      if (diff35d[i]) s += String(" <span class='hl'>") + hx + "</span>";
+      else            s += String(" ") + hx;
+    }
+  } else {
+    s += " жду первый кадр";
+  }
+  s += "</div>";
+  s += "<div class='lg'>Жёлтым = байт изменился с прошлого кадра. Светодиод на плате: зелёный=база, оранжевый=ограничитель, синий=круиз, красный мигает=идёт импульс.</div>";
 
   s += "<p><b>Ручной режим (фон 100 мс):</b><br>";
   s += "<a class='b' href='/cmd?m=80'>ВКЛ круиз (0x80)</a>";
@@ -245,9 +323,15 @@ void canRx() {
       last35d = millis();
       uint8_t n = rx.data_length_code;
       if (n < 8) n = 8;
-      jlog("[RX] 35D: %02X %02X %02X %02X %02X %02X %02X %02X",
-           rx.data[0], rx.data[1], rx.data[2], rx.data[3],
-           rx.data[4], rx.data[5], rx.data[6], rx.data[7]);
+      memcpy(frame35dPrev, frame35d, 8);
+      log35dDelta(rx.data);
+      memcpy(frame35d, rx.data, 8);
+      if (!have35d) {
+        have35d = true;
+        jlog("[RX] 35D первый кадр: %02X %02X %02X %02X %02X %02X %02X %02X",
+             rx.data[0], rx.data[1], rx.data[2], rx.data[3],
+             rx.data[4], rx.data[5], rx.data[6], rx.data[7]);
+      }
     } else if (logAllIDs) {
       static uint32_t lastOther = 0;
       if (millis() - lastOther > 100) {
@@ -288,7 +372,7 @@ void setup() {
   server.begin();
   ArduinoOTA.setHostname("granta-probe");
   ArduinoOTA.begin();
-  jlog("Granta CAN Probe v2.4.13 старт");
+  jlog("Granta CAN Probe v2.4.15 старт");
   jlog("TWAI ok: TX=%d RX=%d, 500 kbit", PIN_TX, PIN_RX);
   jlog("Wi-Fi: %s, http://192.168.4.1", AP_SSID);
 }
@@ -297,6 +381,7 @@ void loop() {
   ArduinoOTA.handle();
   server.handleClient();
   runnerTick();
+  ledTick();
 
   static uint32_t lastTx = 0;
   if (millis() - lastTx >= 100) {
