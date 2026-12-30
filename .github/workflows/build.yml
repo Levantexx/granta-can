@@ -33,7 +33,7 @@ jobs:
         run: |
           rm -rf granta_logger
           mkdir -p granta_logger
-          cp granta_logger.ino mmc_core.h granta_logger/
+          cp granta_logger.ino granta_logger/
           arduino-cli compile \
             --fqbn "esp32:esp32:esp32s3:FlashSize=16M,PartitionScheme=default_8MB,FlashMode=qio,USBMode=hwcdc,CDCOnBoot=default,UploadSpeed=921600,CPUFreq=240,DebugLevel=none" \
             granta_logger --export-binaries
