@@ -13,7 +13,7 @@ jobs:
 
       - name: Определение версии
         run: |
-          VER=$(git log -1 --pretty=%s | grep -oE 'v[0-9]+' | head -n1)
+          VER=$(git log -1 --pretty=%s | grep -oE 'v[0-9]+(\.[0-9]+)*' | head -n1)
           echo "VERSION=${VER:-dev}" >> $GITHUB_ENV
 
       - name: Установка arduino-cli
@@ -28,12 +28,30 @@ jobs:
           arduino-cli config set board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
           arduino-cli core update-index
           arduino-cli core install esp32:esp32
-          
-      - name: Сборка прошивки
+
+      - name: Сборка прошивки (схема разделов = как в IDE)
         run: |
+          rm -rf granta_logger
           mkdir -p granta_logger
           cp granta_logger.ino mmc_core.h granta_logger/
-          arduino-cli compile --fqbn esp32:esp32:esp32s3 granta_logger --export-binaries
+          arduino-cli compile \
+            --fqbn "esp32:esp32:esp32s3:FlashSize=16M,PartitionScheme=default_8MB,FlashMode=qio,USBMode=hwcdc,CDCOnBoot=default,UploadSpeed=921600,CPUFreq=240,DebugLevel=none" \
+            granta_logger --export-binaries
+
+      - name: Проверка размера прошивки (влезает ли в OTA-раздел)
+        run: |
+          BIN=$(find granta_logger/build -name granta_logger.ino.bin | head -n1)
+          if [ -z "$BIN" ]; then
+            echo "Бинарник не найден"; exit 1
+          fi
+          SIZE=$(stat -c%s "$BIN")
+          MAX=3342336   # 0x330000 — размер app0/app1 в схеме default_8MB (8M with spiffs)
+          echo "Размер прошивки: $SIZE байт, лимит OTA-раздела: $MAX байт"
+          if [ "$SIZE" -gt "$MAX" ]; then
+            echo "ПРОШИВКА НЕ ВЛЕЗАЕТ В OTA-РАЗДЕЛ (default_8MB: 2 слота по 0x330000 = 3.19 МБ)."
+            echo "Уменьши прошивку или не меняй схему разделов."
+            exit 1
+          fi
 
       - name: Публикация .bin
         uses: actions/upload-artifact@v4
