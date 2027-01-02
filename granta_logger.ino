@@ -6,8 +6,14 @@
 #include "esp_partition.h"      // OTA один в один
 
 // =====================================================================
-// ========================== CAN v14 — на базе v13 =========================
-// НОВОЕ v12 (нумерация сквозная):
+// ========================== CAN v15 — на базе v14 =========================
+// // НОВОЕ v15 (нумерация сквозная):
+//  П52. ВЕБ-СТРАНИЦА НЕ ЗАВИСАЕТ: кольцевой буфер экранного журнала
+//      2000 -> 300 строк (полный журнал как писался в log.txt на LittleFS,
+//      так и пишется — скачивается целиком). Ответ /logtail собирается
+//      одной аллокацией (reserve) — без фрагментации кучи. Причина зависания:
+//      2000 String в RAM + каждая секунда пересборка ответа из всех строк.
+НОВОЕ v12 (нумерация сквозная):
 //  П34. СКОРОСТЬ: раскладка 0x180 приведена к XML RealDash v4:
 //      б0-б1 = обороты (BE, x0.125), б2-б3 = скорость (BE). Раньше
 //      журнал читал б0-б1 как скорость — стоя на месте писал
@@ -185,7 +191,11 @@ String hex8(uint8_t v);
 String timeStr();
 
 // ------------------------- ЛОГ ---------------------------------------
-#define RING_LINES 2000
+// П52 (v15): 2000 строк в RAM + сборка ответа /logtail из них каждую
+// секунду выедали кучу — страница зависала и уходила «оффлайн» (лог 12).
+// На экране держим 300 строк; ПОЛНЫЙ журнал по-прежнему пишется в log.txt
+// на LittleFS и скачивается целиком — на экране дублировать его не нужно.
+#define RING_LINES 300
 String ring[RING_LINES];
 int ringHead = 0, ringCount = 0;
 bool logging = false;           // стартует ТОЛЬКО кнопкой
@@ -734,7 +744,7 @@ uint32_t otaRebootAt = 0;
 // ------------------------- ВЕБ-ПАНЕЛЬ --------------------------------
 const char PAGE_PROLOG[] = R"rawl(<html><head><meta charset='utf-8'>
 <meta name='viewport' content='width=device-width,initial-scale=1'>
-<title>CAN v14</title><style>
+<title>CAN v15</title><style>
 body{font-family:sans-serif;background:#111;color:#ddd;margin:8px auto;max-width:720px;padding:0 4px}
 h2{color:#8cf;margin:8px 0 4px;font-size:1.1em}
 h3{color:#8cf;margin:10px 0 4px;font-size:.95em}
@@ -762,7 +772,7 @@ input[type=number]{background:#222;color:#ddd;border:1px solid #555;border-radiu
 .sel{font-size:11px;color:#8cf;font-weight:normal}
 .hint{font-size:11px;color:#888}
 </style></head><body>
-<h2>CAN v14</h2>
+<h2>CAN v15</h2>
 <fieldset class='blk'><legend>Лампы 35D — единый блок (DBC: 0x40/0x80/0x10/0x02/0x01)</legend><div id='stLamp' class='stl'>...</div></fieldset>
 <fieldset class='blk b1'><legend>БЛОК-1 — фон v4.0 <label class='sel'><input type='radio' name='blk' value='1' onchange="sel(1)">активен</label></legend>
 <button onclick="f('/bg?m=0')">ВЫКЛ 0x00</button>
@@ -845,7 +855,7 @@ setInterval(function(){
 String statusHtml() {
   // П3 (v6.2): писатель — активный блок по radio
   static const char* WRITER[5] = {"", "Блок-1", "Блок-2", "Блок-3", "Блок-4"};
-  String s = "<b>CAN v14</b> · Общий маяк: " + String(beacon_period) + " мс · " +
+  String s = "<b>CAN v15</b> · Общий маяк: " + String(beacon_period) + " мс · " +
              (activeBlk ? (String("4A2 пишет: ") + WRITER[activeBlk]) : String("4A2 не отправляется")) +
              " · <b>ШИНА:</b> " + (busBad ? String("<span style='color:#f66'>ОШИБКА (bus-off)</span>")
                                           : String("<span style='color:#8f8'>ОК</span>"));
@@ -1005,7 +1015,13 @@ void webInit() {
   });
 
   server.on("/logtail", []() {
+    // П52 (v15): reserve на всю длину ответа — одна аллокация вместо
+    // перевыделений на каждую конкатенацию (раньше это фрагментировало кучу).
     String out;
+    size_t est = 0;
+    for (int i = 0; i < ringCount; i++)
+      est += ring[(ringHead - ringCount + i + RING_LINES) % RING_LINES].length() + 1;
+    out.reserve(est + 16);
     for (int i = 0; i < ringCount; i++)
       out += ring[(ringHead - ringCount + i + RING_LINES) % RING_LINES] + "\n";
     server.send(200, "text/plain", out);
@@ -1169,7 +1185,12 @@ void webInit() {
       server.streamFile(f, "text/plain; charset=utf-8");
       f.close();
     } else {
+      // П52 (v15): тот же reserve, что и в /logtail
       String out;
+      size_t est = 0;
+      for (int i = 0; i < ringCount; i++)
+        est += ring[(ringHead - ringCount + i + RING_LINES) % RING_LINES].length() + 1;
+      out.reserve(est + 16);
       for (int i = 0; i < ringCount; i++)
         out += ring[(ringHead - ringCount + i + RING_LINES) % RING_LINES] + "\n";
       server.send(200, "text/plain", out);
