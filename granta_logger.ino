@@ -6,7 +6,23 @@
 #include "esp_partition.h"      // OTA один в один
 
 // =====================================================================
-// ========================== CAN v15 — на базе v14 =========================
+// ========================== CAN v16 — на базе v15 =========================
+// НОВОЕ v16 (нумерация сквозная):
+//  П53. АВТОСТАРТ ЛОГА ПО ПИТАНИЮ: log.txt открывается в setup(), запись
+//      идёт сразу после подачи питания. Кнопки «Старт лога»/«Стоп лога»
+//      остались на странице как ручная пере-контроль (стоп — можно
+//      поставить паузу, старт — продолжить).
+//      ЖЕЛЕЗОБЕТОН п.5 («автозапусков нет») изменён по требованию
+//      пользователя в v16.
+//  П54. ОЧИСТИТЬ: чистит и веб-журнал (кольцевой буфер), и log.txt —
+//      и СРАЗУ ПРОДОЛЖАЕТ запись (раньше очистка останавливала лог).
+//  П55. СКАЧАТЬ НА ХОДУ: перед отдачей log.txt буфер файла сбрасывается
+//      на диск (flush) — скачанный файл содержит всё до последней строки,
+//      останавливать запись перед скачиванием не нужно.
+//  П56. БЛОК-1: кнопки RES+/RES− С УДЕРЖАНИЕМ (по образцу Блока-3, П10):
+//      пока кнопка держится на странице, код кнопки уходит КАЖДЫЙ кадр
+//      маяка; отпустили — кадр возвращается к базовому б1 = 0x20.
+//      СТАРЫЕ кнопки RES+/RES−/CANCEL/?1 не тронуты — одиночные импульсы.
 // НОВОЕ v15 (нумерация сквозная):
 //  П52. ВЕБ-СТРАНИЦА НЕ ЗАВИСАЕТ: кольцевой буфер экранного журнала
 //      2000 -> 300 строк (полный журнал как писался в log.txt на LittleFS,
@@ -141,14 +157,16 @@
 //  П8. Страница компактная: мелкие кнопки, порядок: версия -> лампы ->
 //      Блок-2 -> Блок-3 -> Блок-1 -> реакция ЭБУ -> журнал -> маяк ->
 //      АРХИВ -> OTA. Подпись «Импульсы уходят только через Блок-1» удалена.
-//  П9. ЖЕЛЕЗОБЕТОН v6.1 не тронут: пины, Wi-Fi, OTA, KS, автозапуски нет.
+//  П9. ЖЕЛЕЗОБЕТОН v6.1 не тронут: пины, Wi-Fi, OTA, KS (автозапуски —
+//      изменено в v16, см. П53).
 //
 //  ЖЕЛЕЗОБЕТОН — НЕ МЕНЯТЬ НИ В ОДНОЙ ВЕРСИИ:
 //   1) Пины:  CAN_TX_PIN 16,  CAN_RX_PIN 17
 //   2) Wi-Fi: SSID CanGR, пароль granta2026
 //   3) OTA-блок ниже — дословно из v2.1, включая тексты ошибок
 //   4) Схема разделов IDE: 8M with spiffs (3MB APP/1.5MB SPIFFS)
-//   5) Автозапусков НЕТ: лог и тесты стартуют только кнопками веб-панели
+//   5) Автозапуск лога по питанию (П53, изменено в v16 по требованию
+//      пользователя; тесты по-прежнему стартуют только кнопками панели)
 // =====================================================================
 
 // ------------------------- ПИНЫ -------------------------------
@@ -198,7 +216,7 @@ String timeStr();
 #define RING_LINES 300
 String ring[RING_LINES];
 int ringHead = 0, ringCount = 0;
-bool logging = false;           // стартует ТОЛЬКО кнопкой
+bool logging = false;           // П53 (v16): поднимается АВТОМАТИЧЕСКИ в setup()
 bool logAllFrames = false;      // П11 (v7): галочка «все кадры 4A2 и 35D»
 File logFile;
 bool fsFull = false;
@@ -246,6 +264,8 @@ int8_t   activeBlk = 0;         // П3 (v6.2): активный блок по ra
 uint8_t  bgMode   = BG_OFF;     // текущий фон
 bool     bgOn      = false;     // П1 (v6): гейт Блока-1 на старте ВЫКЛЮЧЕН. Раньше был true
 uint8_t  pulseOne = 0;          // одиночный импульс на ближайший кадр
+uint8_t  b1Held   = 0;          // П56 (v16): код кнопки Блока-1, удерживаемой сейчас
+                                // (0 = никто не держит; ставит /p?st=1)
 uint8_t  last35D[8] = {0,0,0,0,0,0,0,0};
 bool     have35D  = false;
 uint32_t last35Dms = 0;
@@ -301,7 +321,8 @@ uint8_t  lastLoggedBg = 0xFF;
 void sendFrame4A2() {
   uint8_t d[8];
   d[0] = bgMode;
-  d[1] = (pulseOne != 0) ? pulseOne : BTN_BASE;
+  // П56 (v16): приоритет кадра б1: одиночный импульс -> удержание -> база
+  d[1] = (pulseOne != 0) ? pulseOne : (b1Held ? b1Held : BTN_BASE);
   d[2] = d[3] = d[4] = d[5] = d[6] = 0x00;
   d[7] = ks7(d);
   twai_message_t m;
@@ -374,8 +395,8 @@ void engSend4A2() {
   d[3] = d[4] = d[5] = d[6] = 0x00;
   d[7] = ks7(d);
   twai_message_t m;
-  m.identifier = ID_TX;
-  m.extd = 0; m.rtr = 0; m.data_length_code = 8;
+  m.identifier = ID_TX; m.extd = 0; m.rtr = 0;
+  m.data_length_code = 8;
   memcpy(m.data, d, 8);
   if (twai_transmit(&m, pdMS_TO_TICKS(20)) == ESP_OK) {
     if (logAllFrames) {                    // П11 (v7): каждый кадр Блока-2
@@ -530,6 +551,7 @@ void selectBlock(int8_t n) {
   activeBlk = n;
   bgOn = false; pn_gate = false; b4_gate = false;
   eng_gate = false; eng_fsm = 0; eng_ad8 = 0;
+  b1Held = 0;              // П56 (v16): смена блока сбрасывает удержание Блока-1
   if (n == 1) bgOn = true;
   if (n == 2) eng_gate = true;
   if (n == 3) pn_gate = true;
@@ -559,7 +581,7 @@ void clearAllLamps() {
 void onRx(const twai_message_t& m) {
   if (m.identifier == ID_STATUS && m.data_length_code == 8) {
     // П37: б6 — счётчик; биты 6-7 б4 — бегущий ответ приборки на
-    // Блок-2 (лог 8: ходят 00-40-80 сами). В детектор не учитываем.
+    // Блок-2 (лог 8: ходят 00-40-80 сами, кнопки не трогались).
     uint8_t b4m = m.data[4] & 0x3F, b4o = last35D[4] & 0x3F;
     bool changed = false;
     if (!have35D) changed = true;                 // первый кадр пишем всегда
@@ -744,12 +766,12 @@ uint32_t otaRebootAt = 0;
 // ------------------------- ВЕБ-ПАНЕЛЬ --------------------------------
 const char PAGE_PROLOG[] = R"rawl(<html><head><meta charset='utf-8'>
 <meta name='viewport' content='width=device-width,initial-scale=1'>
-<title>CAN v15</title><style>
+<title>CAN v16</title><style>
 body{font-family:sans-serif;background:#111;color:#ddd;margin:8px auto;max-width:720px;padding:0 4px}
 h2{color:#8cf;margin:8px 0 4px;font-size:1.1em}
 h3{color:#8cf;margin:10px 0 4px;font-size:.95em}
 button{margin:2px;padding:5px 9px;font-size:13px;border-radius:5px;border:0;background:#2a4;color:#fff;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
-button.off{background:#555}button.danger{background:#a33}button.warn{background:#c80}button.v5{background:#36c}
+button.off{background:#555}button.danger{background:#a33}button.warn{background:#c80}button.v5{background:#36c}button.hold{background:#b52}
 #st{font-size:13px;line-height:1.5;background:#1c1c1c;padding:6px;border-radius:6px}
 .stl{font-size:12px;line-height:1.5;background:#1c1c1c;padding:6px;border-radius:6px}
 #log{background:#000;color:#9f9;font-family:monospace;font-size:11px;height:200px;overflow:auto;padding:5px;white-space:pre-wrap}
@@ -772,7 +794,7 @@ input[type=number]{background:#222;color:#ddd;border:1px solid #555;border-radiu
 .sel{font-size:11px;color:#8cf;font-weight:normal}
 .hint{font-size:11px;color:#888}
 </style></head><body>
-<h2>CAN v15</h2>
+<h2>CAN v16</h2>
 <fieldset class='blk'><legend>Лампы 35D — единый блок (DBC: 0x40/0x80/0x10/0x02/0x01)</legend><div id='stLamp' class='stl'>...</div></fieldset>
 <fieldset class='blk b1'><legend>БЛОК-1 — фон v4.0 <label class='sel'><input type='radio' name='blk' value='1' onchange="sel(1)">активен</label></legend>
 <button onclick="f('/bg?m=0')">ВЫКЛ 0x00</button>
@@ -781,7 +803,10 @@ input[type=number]{background:#222;color:#ddd;border:1px solid #555;border-radiu
 <button onclick="f('/p?c=97')">RES+ 0x61</button>
 <button onclick="f('/p?c=98')">RES- 0x62</button>
 <button onclick="f('/p?c=100')">CANCEL 0x64</button>
-<button onclick="f('/p?c=104')">?1 0x68</button>
+<button onclick="f('/p?c=104')">?1 0x68</button><br>
+<span class='hint'>П56 (v16): кнопки с удержанием — держим, код сыплется каждый кадр маяка; старые кнопки не тронуты</span><br>
+<button class='hold' onpointerdown="f('/p?c=97&st=1')" onpointerup="f('/p?c=97&st=0')" onpointerleave="f('/p?c=97&st=0')" onpointercancel="f('/p?c=97&st=0')" oncontextmenu="return false">RES+ УДЕРЖ. 0x61</button>
+<button class='hold' onpointerdown="f('/p?c=98&st=1')" onpointerup="f('/p?c=98&st=0')" onpointerleave="f('/p?c=98&st=0')" onpointercancel="f('/p?c=98&st=0')" oncontextmenu="return false">RES- УДЕРЖ. 0x62</button>
 </fieldset>
 <fieldset class='blk b2'><legend>БЛОК-2 — MMS DLL <label class='sel'><input type='radio' name='blk' value='2' onchange="sel(2)">активен</label></legend>
 <button class='v5' onclick="f('/mode?m=1')">CC</button>
@@ -813,6 +838,7 @@ input[type=number]{background:#222;color:#ddd;border:1px solid #555;border-radiu
 <button onclick="f('/log?act=stop')">Стоп лога</button>
 <button class='danger' onclick="if(confirm('Стереть журнал полностью?'))f('/log?act=clear')">Очистить</button>
 <button onclick="dl()">Скачать log.txt</button><br>
+<span class='hint'>П53: лог пишется АВТОМАТИЧЕСКИ по питанию; П54: «Очистить» не останавливает запись; П55: «Скачать» работает на ходу</span><br>
 <label class='hint'><input type='checkbox' id='allcb' onchange="alllog(this.checked)"> все кадры 4A2 и 35D (пишется каждый кадр, полными байтами)</label>
 <h3>Журнал (последние строки)</h3><div id='log'></div>
 <fieldset class='blk'><legend>Общий маяк 4A2 (ритм всех блоков)</legend>
@@ -855,7 +881,7 @@ setInterval(function(){
 String statusHtml() {
   // П3 (v6.2): писатель — активный блок по radio
   static const char* WRITER[5] = {"", "Блок-1", "Блок-2", "Блок-3", "Блок-4"};
-  String s = "<b>CAN v15</b> · Общий маяк: " + String(beacon_period) + " мс · " +
+  String s = "<b>CAN v16</b> · Общий маяк: " + String(beacon_period) + " мс · " +
              (activeBlk ? (String("4A2 пишет: ") + WRITER[activeBlk]) : String("4A2 не отправляется")) +
              " · <b>ШИНА:</b> " + (busBad ? String("<span style='color:#f66'>ОШИБКА (bus-off)</span>")
                                           : String("<span style='color:#8f8'>ОК</span>"));
@@ -866,6 +892,7 @@ String statusHtml() {
              (bgMode == BG_OFF ? "ВКЛ, режим ВЫКЛ (0x00)" :
               bgMode == BG_LIM ? "ВКЛ, режим ОГРАНИЧИТЕЛЬ (0x80)" : "ВКЛ, режим КРУИЗ (0x40)") :
              "ВЫКЛ — Блок-1 заглушен, тишина");
+  if (b1Held) s += " · <span style='color:#fc6'>УДЕРЖАНИЕ: код " + hex8(b1Held) + " каждый кадр</span>";
   s += "<br><b>ЭБУ:</b> ";
   if (millis() - last35Dms > 2000) s += String("35D: НЕТ СВЯЗИ") +
              (lost35D ? String(" (лампы погашены)") : String(""));
@@ -1143,14 +1170,41 @@ void webInit() {
     server.send(200, "text/plain", "ok");
   });
 
+  // П56 (v16): /p теперь умеет и одиночный импульс (как было), и УДЕРЖАНИЕ.
+  //  Без аргумента st — одиночный импульс (старое поведение, кнопки не тронуты).
+  //  st=1 — кнопка удерживается на странице: код уходит КАЖДЫЙ кадр маяка.
+  //  st=0 — отпущена: поток прекращается, б1 возвращается к 0x20.
+  //  Отпускание без нажатия и дубль pointerup отбрасываются (как П13 в Блоке-3).
   server.on("/p", []() {
     int c = server.arg("c").toInt();
     if (c == BTN_RESUP || c == BTN_RESDN || c == BTN_CANCEL || c == BTN_Q1) {
-      pulseOne = (uint8_t)c;   // уйдёт в ближайший кадр 4A2
       String nm = c == BTN_RESUP ? "RES+ (0x61)" : c == BTN_RESDN ? "RES- (0x62)" :
                   c == BTN_CANCEL ? "CANCEL (0x64)" : "?1 (0x68)";
-      logWrite(String("[Блок-1] кнопка импульс ") + nm +
-               ((!bgOn || eng_gate || pn_gate) ? " — НЕ уйдёт: активен другой блок или Блок-1 ВЫКЛ" : ""));
+      if (server.hasArg("st")) {
+        int st = server.arg("st").toInt();
+        if (st == 1) {
+          if (b1Held != (uint8_t)c) {
+            if (!bgOn) {
+              logWrite(String("[Блок-1] УДЕРЖАНИЕ ") + nm +
+                       " — Блок-1 НЕ активен, кадры не пойдут");
+            } else {
+              b1Held = (uint8_t)c;
+              logWrite(String("[Блок-1] УДЕРЖАНИЕ ") + nm +
+                       " — код уйдёт КАЖДЫЙ кадр маяка (" + String(beacon_period) + " мс)");
+            }
+          }
+        } else {
+          if (b1Held == (uint8_t)c) {
+            b1Held = 0;
+            logWrite(String("[Блок-1] УДЕРЖАНИЕ ") + nm +
+                     " окончено — б1 снова 0x20");
+          } // иначе: дубль pointerup или отпускание без нажатия — молча игнор
+        }
+      } else {
+        pulseOne = (uint8_t)c;   // уйдёт в ближайший кадр 4A2
+        logWrite(String("[Блок-1] кнопка импульс ") + nm +
+                 ((!bgOn || eng_gate || pn_gate) ? " — НЕ уйдёт: активен другой блок или Блок-1 ВЫКЛ" : ""));
+      }
     }
     server.send(200, "text/plain", "ok");
   });
@@ -1159,28 +1213,31 @@ void webInit() {
     String a = server.arg("act");
     if (a == "start") {
       if (fsFull) { logWrite("ЛОГ: место кончилось — сначала ОЧИСТИТЬ журнал"); }
-      else {
+      else if (!logging) {
         logFile = LittleFS.open("/log.txt", FILE_APPEND);
         logging = true;
-        logWrite("ЛОГ: СТАРТ");
+        logWrite("ЛОГ: СТАРТ (ручной — автостарт уже включил запись, П53)");
       }
     } else if (a == "stop") {
       if (logFile) logFile.close();
       logging = false;
-      logWrite("ЛОГ: СТОП");
+      logWrite("ЛОГ: СТОП (ручной — после подачи питания запись вернётся, П53)");
     } else if (a == "clear") {
+      // П54 (v16): чистим и файл, и кольцевой буфер — и сразу продолжаем писать
       if (logFile) logFile.close();
       LittleFS.remove("/log.txt");
       ringHead = 0; ringCount = 0;
       fsFull = false;
-      logging = false;
-      logWrite("ЛОГ: ОЧИЩЕН (буфер + /log.txt)");
+      logFile = LittleFS.open("/log.txt", FILE_APPEND);
+      logging = true;   // очистка НЕ останавливает запись (П53: лог живёт с питанием)
+      logWrite("ЛОГ: ОЧИЩЕН (журнал + /log.txt), запись продолжается");
     }
     server.send(200, "text/plain", "ok");
   });
 
   server.on("/log/download", []() {
     if (LittleFS.exists("/log.txt")) {
+      if (logFile) logFile.flush();   // П55 (v16): свежий срез на диске — скачиваем на ходу
       File f = LittleFS.open("/log.txt", FILE_READ);
       server.streamFile(f, "text/plain; charset=utf-8");
       f.close();
@@ -1255,6 +1312,13 @@ void setup() {
 
   if (!LittleFS.begin(true)) bootErr = "LittleFS не поднялся";
 
+  // П53 (v16): автостарт лога по питанию — лог живёт с момента включения платы.
+  // Кнопки «Старт лога»/«Стоп лога» остаются как ручная пере-контроль.
+  if (bootErr == "") {
+    logFile = LittleFS.open("/log.txt", FILE_APPEND);
+    logging = true;
+  }
+
   twai_general_config_t g = TWAI_GENERAL_CONFIG_DEFAULT(
       (gpio_num_t)CAN_TX_PIN, (gpio_num_t)CAN_RX_PIN, TWAI_MODE_NORMAL);
       twai_timing_config_t t = TWAI_TIMING_CONFIG_500KBITS();
@@ -1263,14 +1327,15 @@ void setup() {
   else if (twai_start() != ESP_OK) bootErr = "CAN-модуль не запущен";
   webInit();
 
-  logWrite("v12: плата поднялась, TX=16 RX=17. Лог — только по кнопке.");
-  logWrite("v12: ВСЕ блоки стартуют ВЫКЛ; маяк 200 мс — внизу страницы.");
+  logWrite("v16: плата поднялась, TX=16 RX=17. Лог пишет АВТОМАТИЧЕСКИ по питанию (П53).");
+  logWrite("v16: П54 — «Очистить» чистит журнал и log.txt, запись продолжается.");
+  logWrite("v16: П55 — «Скачать log.txt» работает на ходу, без остановки записи.");
+  logWrite("v16: П56 — Блок-1: RES+/RES- С УДЕРЖАНИЕМ (по образцу Блока-3); старые кнопки не тронуты.");
   logWrite("v12: лампы 35D: 0x10 тормоз; биты 6-7 б4 — рукопожатие, не лампы (П37).");
   logWrite("v13: СКОРОСТЬ из журнала убрана (П41) — вернём после калибровки по дампу.");
-  logWrite("v13: биты 6-7 б4 — рукопожатие Блока-2 (П42): лампы CC/SL от них отвязаны.");
   logWrite("v14: П43 — лампы CC/SL возвращены на биты 6-7 б4 (0x40/0x80), откат П42.");
-  logWrite("v8: мониторинг шины вкл (bus-off -> восстановление автоматически).");
-  // НИКАКИХ автозапусков: автолога нет — железобетонно
+  // П53 (v16): автозапуск лога РАЗРЕШЁН по требованию пользователя —
+  // пункт 5 ЖЕЛЕЗОБЕТОНА изменён. Тесты по-прежнему стартуют кнопками панели.
 }
 
 // ------------------------- LOOP --------------------------------------
@@ -1314,6 +1379,8 @@ void loop() {
     if (eng_gate)      engTick();       // П1 (v5.1): Блок-2 движок в приоритете
     else if (pn_gate)  pnSend();        // П6: Блок-3 панель (дамп-модель)
     else if (bgOn)     sendFrame4A2();  // Блок-1 фон v4.0 (П1 v6: стартует ВЫКЛ)
-    // else: все три блока выключены — тишина на 4A2
+    // П56 (v16): при активном Блоке-1 удержание RES+/RES- шлёт код
+    // каждый кадр маяка — см. sendFrame4A2 (b1Held).
+    // else: все блоки выключены — тишина на 4A2
   }
 }
