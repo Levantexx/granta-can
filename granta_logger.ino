@@ -6,7 +6,7 @@
 #include "esp_partition.h"      // OTA один в один
 
 // =====================================================================
-// ========================== CAN v12 — на базе v11 =========================
+// ========================== CAN v14 — на базе v13 =========================
 // НОВОЕ v12 (нумерация сквозная):
 //  П34. СКОРОСТЬ: раскладка 0x180 приведена к XML RealDash v4:
 //      б0-б1 = обороты (BE, x0.125), б2-б3 = скорость (BE). Раньше
@@ -76,6 +76,21 @@
 //  П26. Кнопки Блока-2 переименованы: CC и SL (без слов КРУИЗ/ОГРАНИЧИТЕЛЬ).
 //  П27. Из Блока-3 убрана подсказка «нажал = вставка 01 …» и из сканера
 //      строка «(б6 = счётчик, пунктир)» (рамка-пунктир на б6 осталась).
+//
+// НОВОЕ v13 (нумерация сквозная):
+//  П41. СКОРОСТЬ убрана из журнала и со страницы. Лог 9: на стоящей
+//      машине с завёденным мотором б2-б3 живого 0x180 дают 127-129,
+//      дёргаются +/-1 каждые ~0.5 с — это НЕ скорость (похоже на
+//      напряжение бортсети x0.1 В: 12.7-12.9 В). Скорость вернём после
+//      калибровки по дампу «все кадры» (точки по спидометру).
+//      Синтетика 3200 для RealDash не страдает: у неё своя раскладка,
+//      для неё XML верен.
+//  П42. «Перебор 40/80/00» при Блоке-2 — это рукопожатие приборки на
+//      запросы Блока-2 (подтверждено логами 8 и 9). На шине оно
+//      останется — это ответ приборки, убрать нельзя. История пункта:
+//  П43. ОТКАТ П42 по требованию пользователя: лампы CC/SL СНОВА читаются
+//      с битов 6-7 б4 (0x40/0x80), как в v12. Страница ведёт себя как в v12.
+//      В режиме «все кадры» полные байты 35D видны как были.
 //
 // НОВОЕ v11 (нумерация сквозная):
 //  П28. БЛОК-2 переименован в «БЛОК-2 — MMS DLL»: из легенды убраны
@@ -224,8 +239,6 @@ uint8_t  pulseOne = 0;          // одиночный импульс на бли
 uint8_t  last35D[8] = {0,0,0,0,0,0,0,0};
 bool     have35D  = false;
 uint32_t last35Dms = 0;
-int      lastSpeedLogged = -1;
-float    speedKmh = 0.0f;
 bool     brakePressed = false;
 bool     lampCC = false, lampSL = false;
 bool     lampCC_grn = false, lampSL_grn = false;   // ДОБАВКА v5.4 (П9): зелёные лампы
@@ -562,6 +575,7 @@ void onRx(const twai_message_t& m) {
     }
     eng_ada = m.data[4];                          // ДОБАВКА v5.0: подтверждение ЭБУ
     // ПАТЧ v5.4 (П8): раскладка подтверждена, комментарии v2.1 были перепутаны
+    // П43 (откат П42): оранжевые CC/SL снова читаются с битов 6-7 б4 — как было в v12.
     lampCC    = (m.data[4] & 0x40) != 0;          // оранжевая КРУИЗА
     lampSL    = (m.data[4] & 0x80) != 0;          // оранжевая ОГРАНИЧИТЕЛЯ
     lampCC_grn= (m.data[4] & 0x04) != 0;          // зелёная круиза (пара к 0x40)
@@ -613,21 +627,15 @@ void onRx(const twai_message_t& m) {
       }
     }
   }
-  // П34: раскладка по XML RealDash v4 (б0-б1 обороты, б2-б3 скорость).
-  // П40: масштаб скорости живого кадра уточняется — в режиме «все
-  // кадры» пишется полный дамп RX 180 для калибровки по спидометру.
-  if (m.identifier == ID_SPEED && m.data_length_code > 3) {
-    if (logAllFrames) {                    // П40: полный дамп RX 180
+  // П41: СКОРОСТЬ из журнала убрана. Б2-б3 живого 0x180 — не скорость
+  // (лог 9: на стоячей машине 127-129, похоже на напряжение бортсети x0.1 В).
+  // П40: в режиме «все кадры» пишется полный дамп RX 180 (все 8 байтов) —
+  // по нему после выезда с точками по спидометру зададим точную формулу.
+  if (m.identifier == ID_SPEED && m.data_length_code == 8) {
+    if (logAllFrames) {
       String alls = "RX 180 (все):";
       for (int i = 0; i < 8; i++) alls += " " + hex8(m.data[i]);
       logWrite(alls);
-    }
-    uint16_t rawSpd = ((uint16_t)m.data[2] << 8) | m.data[3];
-    speedKmh = rawSpd * 0.01f;             // П40: по XML, уточним по дампу
-    int v = (int)(speedKmh + 0.5f);
-    if (v != lastSpeedLogged) {                   // пишем только при изменении
-      logWrite("СКОРОСТЬ = " + String(v) + " км/ч");
-      lastSpeedLogged = v;
     }
   }
 }
@@ -726,7 +734,7 @@ uint32_t otaRebootAt = 0;
 // ------------------------- ВЕБ-ПАНЕЛЬ --------------------------------
 const char PAGE_PROLOG[] = R"rawl(<html><head><meta charset='utf-8'>
 <meta name='viewport' content='width=device-width,initial-scale=1'>
-<title>CAN v11</title><style>
+<title>CAN v14</title><style>
 body{font-family:sans-serif;background:#111;color:#ddd;margin:8px auto;max-width:720px;padding:0 4px}
 h2{color:#8cf;margin:8px 0 4px;font-size:1.1em}
 h3{color:#8cf;margin:10px 0 4px;font-size:.95em}
@@ -754,7 +762,7 @@ input[type=number]{background:#222;color:#ddd;border:1px solid #555;border-radiu
 .sel{font-size:11px;color:#8cf;font-weight:normal}
 .hint{font-size:11px;color:#888}
 </style></head><body>
-<h2>CAN v12</h2>
+<h2>CAN v14</h2>
 <fieldset class='blk'><legend>Лампы 35D — единый блок (DBC: 0x40/0x80/0x10/0x02/0x01)</legend><div id='stLamp' class='stl'>...</div></fieldset>
 <fieldset class='blk b1'><legend>БЛОК-1 — фон v4.0 <label class='sel'><input type='radio' name='blk' value='1' onchange="sel(1)">активен</label></legend>
 <button onclick="f('/bg?m=0')">ВЫКЛ 0x00</button>
@@ -837,7 +845,7 @@ setInterval(function(){
 String statusHtml() {
   // П3 (v6.2): писатель — активный блок по radio
   static const char* WRITER[5] = {"", "Блок-1", "Блок-2", "Блок-3", "Блок-4"};
-  String s = "<b>CAN v12</b> · Общий маяк: " + String(beacon_period) + " мс · " +
+  String s = "<b>CAN v14</b> · Общий маяк: " + String(beacon_period) + " мс · " +
              (activeBlk ? (String("4A2 пишет: ") + WRITER[activeBlk]) : String("4A2 не отправляется")) +
              " · <b>ШИНА:</b> " + (busBad ? String("<span style='color:#f66'>ОШИБКА (bus-off)</span>")
                                           : String("<span style='color:#8f8'>ОК</span>"));
@@ -852,12 +860,11 @@ String statusHtml() {
   if (millis() - last35Dms > 2000) s += String("35D: НЕТ СВЯЗИ") +
              (lost35D ? String(" (лампы погашены)") : String(""));
   else {
-    if (!lampSL && !lampCC && !brakePressed) s += "ламп нет";
+    if (!brakePressed && !lampCC_grn && !lampSL_grn) s += "ламп нет";
     if (lampCC) s += "КРУИЗ (0x40) ";           // исправление v2.1 (П8)
     if (lampSL) s += "ОГРАНИЧИТЕЛЬ (0x80) ";    // исправление v2.1 (П8)
     if (brakePressed) s += "ТОРМОЗ (0x10)";
   }
-  s += "<br><b>Скорость:</b> " + String((int)(speedKmh + 0.5f)) + " км/ч";
   s += "<br><b>Лог:</b> " + String(fsFull ? "место кончилось" :
        logging ? "пишется" : (ringCount == 0 ? "пусто" : "остановлен"));
   // П23 (v9): заполнение log.txt и оценка времени в режиме «все кадры»
@@ -1238,7 +1245,9 @@ void setup() {
   logWrite("v12: плата поднялась, TX=16 RX=17. Лог — только по кнопке.");
   logWrite("v12: ВСЕ блоки стартуют ВЫКЛ; маяк 200 мс — внизу страницы.");
   logWrite("v12: лампы 35D: 0x10 тормоз; биты 6-7 б4 — рукопожатие, не лампы (П37).");
-  logWrite("v12: сканер 35D: вне б6 и вне битов 6-7 б4 (П37). Скорость — 0x180 б2-б3 (П34).");
+  logWrite("v13: СКОРОСТЬ из журнала убрана (П41) — вернём после калибровки по дампу.");
+  logWrite("v13: биты 6-7 б4 — рукопожатие Блока-2 (П42): лампы CC/SL от них отвязаны.");
+  logWrite("v14: П43 — лампы CC/SL возвращены на биты 6-7 б4 (0x40/0x80), откат П42.");
   logWrite("v8: мониторинг шины вкл (bus-off -> восстановление автоматически).");
   // НИКАКИХ автозапусков: автолога нет — железобетонно
 }
