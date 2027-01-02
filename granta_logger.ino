@@ -6,7 +6,34 @@
 #include "esp_partition.h"      // OTA один в один
 
 // =====================================================================
-// ========================== CAN v16 — на базе v15 =========================
+// ========================== CAN v17 — на базе v16 =========================
+// НОВОЕ v17 (нумерация сквозная):
+//  П57. СКАНЕР Б1: автоматический перебор б1 0x00..0xFF по одному коду
+//      за шаг (окно реакции 2000 мс). Каждый шаг: снапшот 35D -> импульс
+//      кода в б1 (уйдёт с ближайшим маяком) -> сравнение через 2 с ->
+//      строка в журнал («РЕАКЦИЯ — б4: …» или «нет реакции»).
+//      б6 (счётчик) не считается, биты 6-7 б4 маскируются по П37.
+//      Известные коды в строке помечаются (база/RES+/RES-/CANCEL/?1).
+//      Условие: активный Блок-1.
+//  П60. ЗАМОК ПО ОБОРОТАМ УБРАН: сканер работает и на заведённом двигателе
+//      (машина на месте, печку жалко). При RPM > 600 — предупреждение
+//      в журнал раз в 10 с, скан НЕ блокируется. Окно реакции 2000 -> 1000 мс,
+//      полный прогон ~4.5 мин вместо ~8.5.
+//  П58. RX 0x180 больше НЕ пишется в «все кадры» (лог 19: поток топил
+//      журнал за минуты). Обороты из б0-б1 (П34) по-прежнему считаются —
+//      на них стоит защита сканера.
+//  П59. ПРОИЗВОЛЬНЫЙ ИМПУЛЬС Б1: поле ввода на Блоке-1 — любой байт
+//      0x00–0xFF одиночным импульсом с записью в журнал. /p принимает
+//      любой код; УДЕРЖАНИЕ — только для четырёх известных кнопок.
+//  ЖЕЛЕЗОБЕТОН ПРОЕКТА (2027-01-02, не менять ни в одной версии):
+//   а) кадр 4A2 шлёт ТОЛЬКО наш ESP32 (никаких физических подрулевых,
+//      круизного джойстика и MMS-модуля в машине нет и не было)
+//   б) вся круизная/ограничительная логика — в штатном ЭБУ; мы подбираем
+//      ключи (байты и последовательности), а не эмулируем
+//   в) кадр 35D шлёт ЭБУ автомобиля; ESP32 только принимает и читает
+//   г) весь круиз и вся индикация ламп — на веб-странице ESP32; щиток
+//      обычный, круизных ламп на нём нет, для проекта бесполезен
+// =====================================================================
 // НОВОЕ v16 (нумерация сквозная):
 //  П53. АВТОСТАРТ ЛОГА ПО ПИТАНИЮ: log.txt открывается в setup(), запись
 //      идёт сразу после подачи питания. Кнопки «Старт лога»/«Стоп лога»
@@ -318,6 +345,20 @@ uint32_t lastTxMs = 0;
 uint32_t beacon_period = 200;   // ДОБАВКА v5.4 (П7): единый период маяка 4A2, мс
 uint8_t  lastLoggedBg = 0xFF;
 
+// П57 (v17): СКАНЕР Б1 — автоматический перебор 0x00..0xFF
+// П60 (v17b): ЗАМОК ПО ОБОРОТАМ УБРАН по требованию пользователя — скан
+// разрешён и на заведённом двигателе (машина на месте). При RPM > 600 —
+// строка-предупреждение в журнале, скан НЕ блокируется.
+#define SCAN_DWELL 1000      // окно реакции на один код (П60: 1 с, было 2 с — реакция ЭБУ приходит за 1 кадр маяка)
+uint16_t scanIdx = 0;           // текущий код (0..255)
+bool     scanOn = false;        // сканер запущен
+bool     scanPause = false;     // пауза
+bool     scanSnapHave = false;  // снапшот шага снят (идёт окно реакции)
+uint32_t scanStepMs = 0;
+uint8_t  scanSnap[8] = {0,0,0,0,0,0,0,0};
+uint16_t lastRpm = 0;           // П34: обороты из 0x180 (б0-б1 BE x0.125)
+uint32_t last180ms = 0;         // когда пришёл последний 0x180
+
 void sendFrame4A2() {
   uint8_t d[8];
   d[0] = bgMode;
@@ -348,6 +389,87 @@ void sendFrame4A2() {
     logWrite("TX 4A2: НЕ УДАЛСЯ (шина занята или в ошибке)");
   }
   pulseOne = 0;  // импульс живёт один кадр
+}
+
+// ------------------------- СКАНЕР Б1 (П57, П60) -----------------------
+// П60: сканер работает и на заведённом двигателе (машина на месте).
+// При работающем моторе — только предупреждение в журнале, не блокировка.
+void scanRpmWarn() {
+  if (lastRpm > 600 && (millis() - last180ms < 3000)) {
+    static uint32_t lastWarnMs = 0;
+    if (millis() - lastWarnMs > 10000) {           // не чаще раза в 10 с
+      lastWarnMs = millis();
+      logWrite("СКАНЕР: двигатель работает (RPM " + String(lastRpm) +
+               ") — скан продолжается (П60)");
+    }
+  }
+}
+
+void scanStart() {
+  if (scanOn) { logWrite("СКАНЕР: уже идёт"); return; }
+  if (activeBlk != 1 || !bgOn) {
+    logWrite("СКАНЕР: отказ — нужен АКТИВНЫЙ Блок-1 (radio «активен»)");
+    return;
+  }
+  scanOn = true; scanPause = false; scanIdx = 0;
+  scanSnapHave = false; scanStepMs = 0;
+  scanRpmWarn();
+  logWrite("СКАНЕР: СТАРТ — перебор б1 0x00..0xFF, окно реакции " +
+           String(SCAN_DWELL_MS) + " мс на код. Прогон ~4.5 мин.");
+}
+
+void scanStop(const char* reason) {
+  if (scanOn) {
+    scanOn = false;
+    logWrite(String("СКАНЕР: ") + reason + " на б1=0x" + hex8((uint8_t)scanIdx) +
+             " (пройдено " + String(scanIdx) + "/256)");
+  }
+}
+
+// Шаг сканера: снимок 35D -> импульс кода -> сравнение через окно -> лог
+void scanTick() {
+  if (!scanOn || scanPause) return;
+  if (activeBlk != 1 || !bgOn) {
+    logWrite("СКАНЕР: Блок-1 перестал быть активным — СТОП");
+    scanOn = false; return;
+  }
+  scanRpmWarn();
+  uint32_t now = millis();
+  if (!scanSnapHave) {
+    // НАЧАЛО шага: снапшот текущего состояния 35D (маска П37)
+    memcpy(scanSnap, last35D, 8);
+    scanSnap[4] &= 0x3F;
+    scanSnapHave = true;
+    scanStepMs = now;
+    pulseOne = (uint8_t)scanIdx;   // уйдёт с ближайшим маяком
+    return;
+  }
+  if (now - scanStepMs < SCAN_DWELL_MS) return;
+  // КОНЕЦ шага: сравнение снапшота с текущим 35D
+  String d = "";
+  for (int i = 0; i < 8; i++) {
+    if (i == 6) continue;                       // б6 — счётчик
+    uint8_t cur = last35D[i], prv = scanSnap[i];
+    if (i == 4) { cur &= 0x3F; prv &= 0x3F; }   // П37: биты 6-7 б4 не шум
+    if (cur != prv) {
+      if (d.length()) d += "; ";
+      d += "б" + String(i) + ": " + hex8(prv) + "→" + hex8(cur);
+    }
+  }
+  String nm = "";
+  if (scanIdx == 0x20) nm = " (база)";
+  else if (scanIdx == 0x61) nm = " (RES+)";
+  else if (scanIdx == 0x62) nm = " (RES-)";
+  else if (scanIdx == 0x64) nm = " (CANCEL)";
+  else if (scanIdx == 0x68) nm = " (?1)";
+  logWrite("СКАНЕР б1=0x" + hex8((uint8_t)scanIdx) + nm +
+           (d.length() ? ": РЕАКЦИЯ — " + d : ": нет реакции"));
+  scanSnapHave = false;   // следующий тик начнёт новый шаг
+  scanIdx++;
+  if (scanIdx > 255) {
+    scanOn = false;
+    logWrite("СКАНЕР: ЗАВЕРШЁН — все 256 кодов пройдены");
+  }
 }
 
 // =====================================================================
@@ -548,6 +670,9 @@ void selectBlock(int8_t n) {
   // П20 (v9): гейт выбранного блока РЕАЛЬНО включается (раньше все гейты
   // только гасились — отсюда «НЕ активен» при выбранном блоке).
   // П21 (v9): повторный выбор того же блока переустанавливает его гейт.
+  // П57 (v17): смена блока останавливает сканер.
+  if (scanOn) { scanOn = false; scanPause = false;
+    logWrite("СКАНЕР: остановлен (смена активного блока)"); }
   activeBlk = n;
   bgOn = false; pn_gate = false; b4_gate = false;
   eng_gate = false; eng_fsm = 0; eng_ad8 = 0;
@@ -659,16 +784,11 @@ void onRx(const twai_message_t& m) {
       }
     }
   }
-  // П41: СКОРОСТЬ из журнала убрана. Б2-б3 живого 0x180 — не скорость
-  // (лог 9: на стоячей машине 127-129, похоже на напряжение бортсети x0.1 В).
-  // П40: в режиме «все кадры» пишется полный дамп RX 180 (все 8 байтов) —
-  // по нему после выезда с точками по спидометру зададим точную формулу.
+  // П58 (v17): RX 180 из «все кадры» УБРАН (лог 19: поток топил журнал
+  // за минуты). Обороты (П34) считаются всегда — на них защита сканера.
   if (m.identifier == ID_SPEED && m.data_length_code == 8) {
-    if (logAllFrames) {
-      String alls = "RX 180 (все):";
-      for (int i = 0; i < 8; i++) alls += " " + hex8(m.data[i]);
-      logWrite(alls);
-    }
+    lastRpm = (uint16_t)(((uint16_t)m.data[0] << 8) | m.data[1]) / 8;  // x0.125
+    last180ms = millis();
   }
 }
 
@@ -766,7 +886,7 @@ uint32_t otaRebootAt = 0;
 // ------------------------- ВЕБ-ПАНЕЛЬ --------------------------------
 const char PAGE_PROLOG[] = R"rawl(<html><head><meta charset='utf-8'>
 <meta name='viewport' content='width=device-width,initial-scale=1'>
-<title>CAN v16</title><style>
+<title>CAN v17</title><style>
 body{font-family:sans-serif;background:#111;color:#ddd;margin:8px auto;max-width:720px;padding:0 4px}
 h2{color:#8cf;margin:8px 0 4px;font-size:1.1em}
 h3{color:#8cf;margin:10px 0 4px;font-size:.95em}
@@ -794,7 +914,7 @@ input[type=number]{background:#222;color:#ddd;border:1px solid #555;border-radiu
 .sel{font-size:11px;color:#8cf;font-weight:normal}
 .hint{font-size:11px;color:#888}
 </style></head><body>
-<h2>CAN v16</h2>
+<h2>CAN v17</h2>
 <fieldset class='blk'><legend>Лампы 35D — единый блок (DBC: 0x40/0x80/0x10/0x02/0x01)</legend><div id='stLamp' class='stl'>...</div></fieldset>
 <fieldset class='blk b1'><legend>БЛОК-1 — фон v4.0 <label class='sel'><input type='radio' name='blk' value='1' onchange="sel(1)">активен</label></legend>
 <button onclick="f('/bg?m=0')">ВЫКЛ 0x00</button>
@@ -803,8 +923,10 @@ input[type=number]{background:#222;color:#ddd;border:1px solid #555;border-radiu
 <button onclick="f('/p?c=97')">RES+ 0x61</button>
 <button onclick="f('/p?c=98')">RES- 0x62</button>
 <button onclick="f('/p?c=100')">CANCEL 0x64</button>
-<button onclick="f('/p?c=104')">?1 0x68</button><br>
-<span class='hint'>П56 (v16): кнопки с удержанием — держим, код сыплется каждый кадр маяка; старые кнопки не тронуты</span><br>
+<button onclick="f('/p?c=104')">?1 0x68</button>
+<input id='pcode' type='text' maxlength='2' style='width:46px;background:#222;color:#ddd;border:1px solid #555;border-radius:4px;padding:4px' placeholder='hex'>
+<button onclick="f('/p?c='+parseInt(document.getElementById('pcode').value,16))">ИМПУЛЬС б1</button><br>
+<span class='hint'>П59: поле выше — любой код 0x00–0xFF одиночным импульсом; П56: кнопки с удержанием сыплют код каждый кадр маяка</span><br>
 <button class='hold' onpointerdown="f('/p?c=97&st=1')" onpointerup="f('/p?c=97&st=0')" onpointerleave="f('/p?c=97&st=0')" onpointercancel="f('/p?c=97&st=0')" oncontextmenu="return false">RES+ УДЕРЖ. 0x61</button>
 <button class='hold' onpointerdown="f('/p?c=98&st=1')" onpointerup="f('/p?c=98&st=0')" onpointerleave="f('/p?c=98&st=0')" onpointercancel="f('/p?c=98&st=0')" oncontextmenu="return false">RES- УДЕРЖ. 0x62</button>
 </fieldset>
@@ -832,13 +954,20 @@ input[type=number]{background:#222;color:#ddd;border:1px solid #555;border-radiu
 <button onclick="f('/b4?c=64')">0x40</button>
 <button onclick="f('/b4?c=128')">0x80</button>
 </fieldset>
+<fieldset class='blk bS'><legend>СКАНЕР Б1 — перебор 0x00–0xFF (П60: активный Блок-1, окно 1 с; работает и на заведённом)</legend>
+<button onclick="f('/scan?act=start')">СКАН СТАРТ</button>
+<button onclick="f('/scan?act=pause')">ПАУЗА</button>
+<button onclick="f('/scan?act=resume')">ПРОДОЛЖИТЬ</button>
+<button class='danger' onclick="f('/scan?act=stop')">СТОП</button><br>
+<span class='hint'>Каждый код: импульс в б1, сравнение 35D до/после. Результат — в журнале строками «СКАНЕР б1=0xXX».</span>
+</fieldset>
 <fieldset class='blk bS'><legend>Реакция ЭБУ — сканер 35D (б6 не учитывается)</legend><div id='stScan' class='stl'>...</div></fieldset>
 <h3>Журнал</h3>
 <button onclick="f('/log?act=start')">Старт лога</button>
 <button onclick="f('/log?act=stop')">Стоп лога</button>
 <button class='danger' onclick="if(confirm('Стереть журнал полностью?'))f('/log?act=clear')">Очистить</button>
 <button onclick="dl()">Скачать log.txt</button><br>
-<span class='hint'>П53: лог пишется АВТОМАТИЧЕСКИ по питанию; П54: «Очистить» не останавливает запись; П55: «Скачать» работает на ходу</span><br>
+<span class='hint'>П53: лог пишется АВТОМАТИЧЕСКИ по питанию; П54: «Очистить» не останавливает запись; П55: «Скачать» работает на ходу; П58: RX 180 в «все кадры» не пишется</span><br>
 <label class='hint'><input type='checkbox' id='allcb' onchange="alllog(this.checked)"> все кадры 4A2 и 35D (пишется каждый кадр, полными байтами)</label>
 <h3>Журнал (последние строки)</h3><div id='log'></div>
 <fieldset class='blk'><legend>Общий маяк 4A2 (ритм всех блоков)</legend>
@@ -881,7 +1010,7 @@ setInterval(function(){
 String statusHtml() {
   // П3 (v6.2): писатель — активный блок по radio
   static const char* WRITER[5] = {"", "Блок-1", "Блок-2", "Блок-3", "Блок-4"};
-  String s = "<b>CAN v16</b> · Общий маяк: " + String(beacon_period) + " мс · " +
+  String s = "<b>CAN v17</b> · Общий маяк: " + String(beacon_period) + " мс · " +
              (activeBlk ? (String("4A2 пишет: ") + WRITER[activeBlk]) : String("4A2 не отправляется")) +
              " · <b>ШИНА:</b> " + (busBad ? String("<span style='color:#f66'>ОШИБКА (bus-off)</span>")
                                           : String("<span style='color:#8f8'>ОК</span>"));
@@ -923,6 +1052,10 @@ String statusHtml() {
                   " | ближайший нибл " + hex8(pnEvtNib()) +
                   " | счётчик " + String(pn_cnt)
                 : String("не активна"));
+  // П57 (v17): прогресс сканера б1
+  if (scanOn) s += "<br><b>СКАНЕР б1:</b> " +
+       (scanPause ? String("<span style='color:#fc6'>ПАУЗА</span> на 0x") : String("идёт, код 0x")) +
+       hex8((uint8_t)scanIdx) + " (" + String(scanIdx) + "/256)";
   s += String("<br><b>Маркер приёма 4A2 (б1 бит2):</b> ") + (hs35D ? "ЕСТЬ" : "нет");
   s += "<br><b>б4 35D:</b> " + hex8(last35D[4]);
   return s;
@@ -1170,20 +1303,29 @@ void webInit() {
     server.send(200, "text/plain", "ok");
   });
 
-  // П56 (v16): /p теперь умеет и одиночный импульс (как было), и УДЕРЖАНИЕ.
-  //  Без аргумента st — одиночный импульс (старое поведение, кнопки не тронуты).
+  // П56 (v16) + П59 (v17): /p принимает ЛЮБОЙ код 0x00–0xFF одиночным
+  //  импульсом (поле на Блоке-1); имена — только у известных кнопок.
   //  st=1 — кнопка удерживается на странице: код уходит КАЖДЫЙ кадр маяка.
   //  st=0 — отпущена: поток прекращается, б1 возвращается к 0x20.
+  //  УДЕРЖАНИЕ — только для четырёх известных кнопок (61/62/64/68).
   //  Отпускание без нажатия и дубль pointerup отбрасываются (как П13 в Блоке-3).
   server.on("/p", []() {
     int c = server.arg("c").toInt();
-    if (c == BTN_RESUP || c == BTN_RESDN || c == BTN_CANCEL || c == BTN_Q1) {
-      String nm = c == BTN_RESUP ? "RES+ (0x61)" : c == BTN_RESDN ? "RES- (0x62)" :
-                  c == BTN_CANCEL ? "CANCEL (0x64)" : "?1 (0x68)";
+    if (c >= 0 && c <= 255) {
+      bool known = (c == BTN_RESUP || c == BTN_RESDN || c == BTN_CANCEL || c == BTN_Q1);
+      String nm;
+      if      (c == BTN_RESUP)  nm = "RES+ (0x61)";
+      else if (c == BTN_RESDN)  nm = "RES- (0x62)";
+      else if (c == BTN_CANCEL) nm = "CANCEL (0x64)";
+      else if (c == BTN_Q1)     nm = "?1 (0x68)";
+      else nm = "код 0x" + hex8((uint8_t)c) + " (произвольный, П59)";
       if (server.hasArg("st")) {
         int st = server.arg("st").toInt();
         if (st == 1) {
-          if (b1Held != (uint8_t)c) {
+          if (!known) {
+            logWrite(String("[Блок-1] УДЕРЖАНИЕ ") + nm +
+                     " — отклонено: удержание только для RES+/RES-/CANCEL/?1");
+          } else if (b1Held != (uint8_t)c) {
             if (!bgOn) {
               logWrite(String("[Блок-1] УДЕРЖАНИЕ ") + nm +
                        " — Блок-1 НЕ активен, кадры не пойдут");
@@ -1204,6 +1346,24 @@ void webInit() {
         pulseOne = (uint8_t)c;   // уйдёт в ближайший кадр 4A2
         logWrite(String("[Блок-1] кнопка импульс ") + nm +
                  ((!bgOn || eng_gate || pn_gate) ? " — НЕ уйдёт: активен другой блок или Блок-1 ВЫКЛ" : ""));
+      }
+    }
+    server.send(200, "text/plain", "ok");
+  });
+
+  // П57 (v17): управление сканером б1
+  server.on("/scan", []() {
+    String a = server.arg("act");
+    if      (a == "start")  scanStart();
+    else if (a == "stop")   scanStop("ОСТАНОВЛЕН кнопкой");
+    else if (a == "pause")  {
+      if (scanOn && !scanPause) { scanPause = true;
+        logWrite("СКАНЕР: ПАУЗА на б1=0x" + hex8((uint8_t)scanIdx)); }
+    } else if (a == "resume") {
+      if (scanOn && scanPause) {
+        scanPause = false; scanSnapHave = false; scanStepMs = millis();
+        scanRpmWarn();
+        logWrite("СКАНЕР: продолжение с б1=0x" + hex8((uint8_t)scanIdx));
       }
     }
     server.send(200, "text/plain", "ok");
@@ -1327,10 +1487,11 @@ void setup() {
   else if (twai_start() != ESP_OK) bootErr = "CAN-модуль не запущен";
   webInit();
 
-  logWrite("v16: плата поднялась, TX=16 RX=17. Лог пишет АВТОМАТИЧЕСКИ по питанию (П53).");
-  logWrite("v16: П54 — «Очистить» чистит журнал и log.txt, запись продолжается.");
-  logWrite("v16: П55 — «Скачать log.txt» работает на ходу, без остановки записи.");
-  logWrite("v16: П56 — Блок-1: RES+/RES- С УДЕРЖАНИЕМ (по образцу Блока-3); старые кнопки не тронуты.");
+  logWrite("v17: плата поднялась, TX=16 RX=17. Лог пишет АВТОМАТИЧЕСКИ по питанию (П53).");
+  logWrite("v17: П57 — СКАНЕР Б1: автоматический перебор 0x00..0xFF (окно 1 с, нужен активный Блок-1).");
+  logWrite("v17: П60 — замок по оборотам снят: скан работает и на заведённом двигателе (предупреждение вместо блокировки).");
+  logWrite("v17: П58 — RX 180 больше не пишется в «все кадры» (лог 19: поток топил журнал).");
+  logWrite("v17: П59 — произвольный импульс б1: поле на Блоке-1, любой код 0x00–0xFF.");
   logWrite("v12: лампы 35D: 0x10 тормоз; биты 6-7 б4 — рукопожатие, не лампы (П37).");
   logWrite("v13: СКОРОСТЬ из журнала убрана (П41) — вернём после калибровки по дампу.");
   logWrite("v14: П43 — лампы CC/SL возвращены на биты 6-7 б4 (0x40/0x80), откат П42.");
@@ -1347,6 +1508,8 @@ void loop() {
 
   twai_message_t rx;
   while (twai_receive(&rx, 0) == ESP_OK) onRx(rx);
+
+  scanTick();   // П57 (v17): шаги сканера б1 (только при активном Блоке-1)
 
   // П8 (v6.1): потеря связи 35D — гасим лампы один раз, лампы «застывают» не должны
   if (have35D && !lost35D && millis() - last35Dms > 2000) {
